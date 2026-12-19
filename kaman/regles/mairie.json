@@ -1,6 +1,6 @@
 {
   "service": "mairie",
-  "version": "1.0",
+  "version": "1.1",
   "libelle": "Mairie (fictive) : demande de rendez-vous",
   "responsable": "Mairie de démonstration",
   "base_juridique": {
@@ -10,13 +10,51 @@
   },
   "conservation_jours": 90,
   "champs": {
-    "nom": {"libelle": "Nom complet"},
-    "contact": {"libelle": "Téléphone ou e-mail"},
-    "motif": {"libelle": "Motif du rendez-vous", "choix": ["Acte de naissance", "Légalisation de signature", "Mariage", "Autre démarche"]}
+    "nom": {
+      "libelle": "Nom complet"
+    },
+    "contact": {
+      "libelle": "Téléphone ou e-mail"
+    },
+    "motif": {
+      "libelle": "Motif du rendez-vous",
+      "choix": [
+        "Acte de naissance",
+        "Légalisation de signature",
+        "Mariage",
+        "Autre démarche"
+      ]
+    }
   },
   "finalites": {
-    "traiter_demande": {"libelle": "Traiter la demande", "champs": ["motif"], "exceptionnel": false},
-    "contacter_usager": {"libelle": "Contacter l'usager", "champs": ["nom", "contact"], "exceptionnel": true}
+    "traiter_demande": {
+      "libelle": "Traiter la demande",
+      "champs": [
+        "motif"
+      ],
+      "exceptionnel": false
+    },
+    "contacter_usager": {
+      "libelle": "Contacter l'usager",
+      "champs": [
+        "nom",
+        "contact"
+      ],
+      "exceptionnel": true
+    }
   },
-  "statuts": ["en attente", "confirmé", "clôturé"]
+  "statuts": [
+    "en attente",
+    "confirmé",
+    "clôturé"
+  ],
+  "sous_traitance": {
+    "destinataire": "Prestataire de statistiques (fictif)",
+    "finalite": "Statistiques de fréquentation",
+    "champs": [
+      "motif"
+    ],
+    "seuil": 5
+  },
+  "partage_max_jours": 30
 }

@@ -52,7 +52,7 @@ def deposer(c, service="mairie", champs=None, consentement=False):
     champs, i = champs or (MAIRIE if service == "mairie" else UNIV), str(uuid.uuid4())
     cle = c.get("/api/config").json()["cle_coffre"]
     return i, c.post("/api/dossiers", json={
-        "id": i, "service": service, "regle_version": "1.0", "consentement": consentement,
+        "id": i, "service": service, "regle_version": "1.1", "consentement": consentement,
         "champs": {k: chiffrer(cle, i, k, v) for k, v in champs.items()}})
 
 
@@ -213,7 +213,7 @@ def test_chiffrement_invalide_refuse(client):
     amina = client("amina")
     i = str(uuid.uuid4())
     v = {"iv": "A" * 16, "chiffre": "A" * 24, "cle": "A" * 512}
-    r = amina.post("/api/dossiers", json={"id": i, "service": "mairie", "regle_version": "1.0",
+    r = amina.post("/api/dossiers", json={"id": i, "service": "mairie", "regle_version": "1.1",
                                           "champs": {k: v for k in MAIRIE}})
     assert r.status_code == 422
 

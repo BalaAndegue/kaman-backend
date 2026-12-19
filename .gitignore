@@ -4,3 +4,4 @@ __pycache__/
 .venv/
 *.db
 *.pem
+donnees-soustraitant/

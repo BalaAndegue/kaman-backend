@@ -1,6 +1,6 @@
 {
   "service": "universite",
-  "version": "1.0",
+  "version": "1.1",
   "libelle": "Université (fictive) : inscription",
   "responsable": "Université de démonstration",
   "base_juridique": {
@@ -10,13 +10,51 @@
   },
   "conservation_jours": 365,
   "champs": {
-    "nom": {"libelle": "Nom complet"},
-    "numero_etudiant": {"libelle": "Numéro étudiant"},
-    "filiere": {"libelle": "Filière", "choix": ["Informatique", "Génie civil", "Gestion", "Droit"]}
+    "nom": {
+      "libelle": "Nom complet"
+    },
+    "numero_etudiant": {
+      "libelle": "Numéro étudiant"
+    },
+    "filiere": {
+      "libelle": "Filière",
+      "choix": [
+        "Informatique",
+        "Génie civil",
+        "Gestion",
+        "Droit"
+      ]
+    }
   },
   "finalites": {
-    "traiter_demande": {"libelle": "Traiter l'inscription", "champs": ["numero_etudiant", "filiere"], "exceptionnel": false},
-    "verifier_identite": {"libelle": "Vérifier l'identité", "champs": ["nom"], "exceptionnel": true}
+    "traiter_demande": {
+      "libelle": "Traiter l'inscription",
+      "champs": [
+        "numero_etudiant",
+        "filiere"
+      ],
+      "exceptionnel": false
+    },
+    "verifier_identite": {
+      "libelle": "Vérifier l'identité",
+      "champs": [
+        "nom"
+      ],
+      "exceptionnel": true
+    }
   },
-  "statuts": ["en attente", "inscrit", "refusé"]
+  "statuts": [
+    "en attente",
+    "inscrit",
+    "refusé"
+  ],
+  "sous_traitance": {
+    "destinataire": "Prestataire de statistiques (fictif)",
+    "finalite": "Statistiques d'inscription",
+    "champs": [
+      "filiere"
+    ],
+    "seuil": 5
+  },
+  "partage_max_jours": 30
 }

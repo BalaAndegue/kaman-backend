@@ -3,7 +3,8 @@
 Les valeurs sont chiffrées dans le navigateur (AES-256-GCM, une clé par champ). Le serveur ne
 reçoit que le chiffré et la clé du champ, elle-même enveloppée pour le coffre (RSA-OAEP).
 À la lecture, le coffre ré-enveloppe la clé pour le navigateur demandeur : aucune valeur
-en clair ne passe par le serveur.
+en clair ne passe par le serveur. Seule exception, les rubriques à liste fermée (motif, filière)
+que la règle déclare pour les statistiques anonymisées : voir ouvrir_categorie.
 """
 import base64
 import hashlib
@@ -13,8 +14,10 @@ import os
 import secrets
 from pathlib import Path
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 OAEP = padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
 GENESE = "0" * 64
@@ -62,6 +65,18 @@ class Coffre:
         if not isinstance(destinataire, rsa.RSAPublicKey) or destinataire.key_size < 2048:
             raise ValueError("clé publique refusée")
         return b64(destinataire.encrypt(self._cle.decrypt(base64.b64decode(enveloppe), OAEP), OAEP))
+
+    def ouvrir_categorie(self, dossier_id: str, champ: str, ligne, choix: list):
+        """Seule lecture faite par le serveur : une rubrique à liste fermée, pour les statistiques.
+
+        Une valeur hors liste est écartée : elle pourrait identifier quelqu'un."""
+        cle = self._cle.decrypt(base64.b64decode(ligne["enveloppe"]), OAEP)
+        try:
+            valeur = AESGCM(cle).decrypt(base64.b64decode(ligne["iv"]), base64.b64decode(ligne["chiffre"]),
+                                         f"{dossier_id}|{champ}".encode()).decode()
+        except InvalidTag:
+            return None
+        return valeur if valeur in choix else None
 
     # --- Journal chaîné : chaque ligne est scellée avec le sceau de la précédente ---
 

@@ -17,8 +17,11 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import moteur
+from . import ia, moteur
+from .anonymisation import anonymiser
 from .base import Base, Refus
+from .canal import CanalRefuse, ClientServeur
+from .ca import CertificatRefuse
 from .coffre import Coffre, hacher, verifier
 
 ICI = Path(__file__).parent
@@ -79,6 +82,22 @@ class DemandeException(Strict):
     justification: str = Field(min_length=10, max_length=300)
 
 
+class Partage(Strict):
+    identifiant: str = Field(max_length=64)
+    champs: list[str] = Field(min_length=1, max_length=20)
+    modifier: bool = False
+    jours: int
+
+
+class Texte(Strict):
+    texte: str = Field(min_length=3, max_length=2000)
+
+
+class Audit(Strict):
+    finalite: str = Field(min_length=5, max_length=300)
+    champs: list[str] = Field(min_length=1, max_length=12)
+
+
 class DecisionException(Strict):
     accepter: bool
 
@@ -88,10 +107,12 @@ class Recherche(Strict):
 
 
 def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: int = 300,
-              interface: Path | None = None) -> FastAPI:
+              interface: Path | None = None, modele: ia.Modele | None = None,
+              soustraitant: ClientServeur | None = None) -> FastAPI:
     regles = moteur.charger_regles(ICI / "regles")
     cles = Coffre(coffre)
     base = Base(donnees, coffre, cles)
+    modele = modele or ia.Modele("http://localhost:8090")
     essais: dict[str, list] = {}
 
     app = FastAPI(title="Kaman", docs_url=None, redoc_url=None, openapi_url=None)
@@ -151,6 +172,10 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
         if not d.autorise:
             raise Refus(code, d.motif)
 
+    def partage_de(c, a, dossier_id):
+        return c.execute("SELECT * FROM coffre.partages WHERE dossier_id = ? AND beneficiaire_id = ?",
+                         (dossier_id, a["id"])).fetchone() if a["role"] == "usager" else None
+
     def exiger_proprietaire(c, a, dossier, action):
         if not proprietaire(a, dossier):
             trancher(c, a, action, moteur.refus("Ce dossier ne vous appartient pas"), dossier)
@@ -183,7 +208,7 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
         c.execute("INSERT OR REPLACE INTO coffre.cles VALUES(?,?,?)", (dossier_id, champ, v.cle))
 
     def detruire(c, dossier_id):
-        for table in ("valeurs", "coffre.cles", "coffre.exceptions"):
+        for table in ("valeurs", "coffre.cles", "coffre.exceptions", "coffre.partages"):
             c.execute(f"DELETE FROM {table} WHERE dossier_id = ?", (dossier_id,))
         c.execute("DELETE FROM dossiers WHERE id = ?", (dossier_id,))
 
@@ -225,7 +250,8 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
     @app.get("/api/config")
     def config():
         return {"demo": demo, "cle_coffre": cles.publique, "regles": regles,
-                "duree_exception": duree_exception}
+                "duree_exception": duree_exception,
+                "ia": modele.disponible(), "soustraitant": soustraitant.protection if soustraitant else None}
 
     @app.get("/api/moi")
     def moi(request: Request):
@@ -286,8 +312,9 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
         with base.ouvrir() as c:
             a, dossier = acteur(c, request), trouver(c, dossier_id)
             regle, t, fin = regles[dossier["service"]], maintenant(), None
-            if a["role"] == "usager":
-                exiger_proprietaire(c, a, dossier, "lecture")
+            if a["role"] == "usager" and not proprietaire(a, dossier):
+                d = moteur.decider_beneficiaire(dossier, partage_de(c, a, dossier_id), t)
+            elif a["role"] == "usager":
                 d = moteur.Decision(True, "Consultation par l'usager", tuple(regle["champs"]))
             else:
                 auto = c.execute("""SELECT expire_le FROM coffre.exceptions WHERE dossier_id=? AND agent_id=?
@@ -314,13 +341,18 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
         with base.ouvrir() as c:
             a, dossier = acteur(c, request), trouver(c, dossier_id)
             regle = regles[dossier["service"]]
-            exiger_proprietaire(c, a, dossier, "correction")
+            motif = "Identité confirmée"
+            if not proprietaire(a, dossier):
+                d = moteur.decider_beneficiaire(dossier, partage_de(c, a, dossier_id), maintenant(), champ)
+                if not d.autorise:
+                    trancher(c, a, "correction", d, dossier)
+                motif = d.motif
             if champ not in regle["champs"]:
                 trancher(c, a, "correction", moteur.refus("Champ non prévu par la règle"), dossier, code=422)
             if not verifier_mot_de_passe(a["identifiant"], corps.mot_de_passe, a["empreinte"]):
                 trancher(c, a, "correction", moteur.refus("Identité non confirmée"), dossier)
             controler_valeur(corps.valeur)
-            trancher(c, a, "correction", moteur.Decision(True, "Identité confirmée", (champ,)), dossier,
+            trancher(c, a, "correction", moteur.Decision(True, motif, (champ,)), dossier,
                      version=regle["version"])
             ranger(c, dossier_id, champ, corps.valeur)
         return {"ok": True}
@@ -355,10 +387,174 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
             detruire(c, dossier_id)
         return {"ok": True}
 
+    # --- Partage : l'usager donne à un autre usager des droits sur ses propres données ---
+
+    @app.post("/api/dossiers/{dossier_id}/partages", status_code=201)
+    def partager(dossier_id: str, corps: Partage, request: Request):
+        with base.ouvrir() as c:
+            a, dossier = acteur(c, request), trouver(c, dossier_id)
+            regle, t = regles[dossier["service"]], maintenant()
+            exiger_proprietaire(c, a, dossier, "partage")
+            autre = c.execute("SELECT * FROM coffre.comptes WHERE identifiant = ? AND role = 'usager'",
+                              (corps.identifiant,)).fetchone()
+            if autre is None or autre["id"] == a["id"]:
+                raise Refus(422, "Indiquez l'identifiant d'un autre usager")
+            d = moteur.decider_partage(regle, dossier, corps.champs, corps.jours, t)
+            if d.autorise:
+                droit = "lecture et correction" if corps.modifier else "lecture"
+                d = moteur.Decision(True, f"{d.motif} à {autre['identifiant']} : {droit}", d.champs)
+            trancher(c, a, "partage", d, dossier, version=regle["version"], code=422)
+            c.execute("""INSERT OR REPLACE INTO coffre.partages(dossier_id, proprietaire_id, beneficiaire_id, champs,
+                         modifier, expire_le) VALUES(?,?,?,?,?,?)""",
+                      (dossier_id, a["id"], autre["id"], ",".join(d.champs), int(corps.modifier), t + corps.jours * 86400))
+        return {"ok": True}
+
+    @app.get("/api/partages")
+    def lister_partages(request: Request):
+        """Ce que j'ai ouvert aux autres, et ce que les autres m'ont ouvert."""
+        with base.ouvrir() as c:
+            a = acteur(c, request, "usager")
+            lignes = [dict(l) for l in c.execute("""SELECT s.*, d.service, d.statut, p.identifiant AS proprietaire,
+                b.identifiant AS beneficiaire FROM coffre.partages s JOIN dossiers d ON d.id = s.dossier_id
+                JOIN coffre.comptes p ON p.id = s.proprietaire_id JOIN coffre.comptes b ON b.id = s.beneficiaire_id
+                WHERE (s.proprietaire_id = ? OR s.beneficiaire_id = ?) AND s.expire_le > ?""",
+                (a["id"], a["id"], maintenant()))]
+        r = {"donnes": [], "recus": []}
+        for l in lignes:
+            r["donnes" if l["proprietaire_id"] == a["id"] else "recus"].append(
+                {**{k: l[k] for k in ("id", "dossier_id", "service", "statut", "proprietaire", "beneficiaire", "expire_le")},
+                 "champs": l["champs"].split(","), "modifier": bool(l["modifier"])})
+        return r
+
+    @app.delete("/api/partages/{partage_id}")
+    def retirer_partage(partage_id: int, request: Request):
+        with base.ouvrir() as c:
+            a = acteur(c, request, "usager")
+            l = c.execute("""SELECT s.dossier_id, b.identifiant FROM coffre.partages s JOIN coffre.comptes b
+                             ON b.id = s.beneficiaire_id WHERE s.id = ? AND s.proprietaire_id = ?""",
+                          (partage_id, a["id"])).fetchone()
+            if l is None:
+                raise Refus(404, "Partage introuvable")
+            trancher(c, a, "fin de partage", moteur.Decision(True, f"Accès retiré à {l['identifiant']}"),
+                     trouver(c, l["dossier_id"]))
+            c.execute("DELETE FROM coffre.partages WHERE id = ?", (partage_id,))
+        return {"ok": True}
+
+    # --- Sous-traitant : uniquement des effectifs anonymisés ---
+
+    ENVOI = "envoi de statistiques anonymisées"
+
+    def preparer_lot(c, service):
+        return anonymiser(c, cles, regles[service], maintenant())
+
+    @app.get("/api/sous-traitance")
+    def apercu(request: Request):
+        with base.ouvrir() as c:
+            a = acteur(c, request, "superviseur")
+            return {"lot": preparer_lot(c, a["service"]), "protection": soustraitant.protection if soustraitant else None}
+
+    @app.post("/api/sous-traitance")
+    def envoyer(request: Request):
+        with base.ouvrir() as c:
+            a = acteur(c, request, "superviseur")
+            if soustraitant is None:
+                raise Refus(409, "Aucun sous-traitant configuré (option --sous-traitant)")
+            regle, lot = regles[a["service"]], preparer_lot(c, a["service"])
+            champs = tuple(regle["sous_traitance"]["champs"])
+            trancher(c, a, ENVOI, moteur.Decision(
+                True, f"Effectifs sans identité ni pseudonyme, vers : {regle['sous_traitance']['destinataire']}", champs),
+                version=regle["version"])
+        try:  # hors transaction : un sous-traitant lent ne bloque pas la base
+            statut, r = soustraitant.post("/lots", lot)
+        except (OSError, ValueError, CanalRefuse, CertificatRefuse) as e:
+            raise Refus(502, f"Sous-traitant injoignable ou refusé : {e}") from None
+        if statut != 200:
+            raise Refus(502, f"Lot refusé par le sous-traitant ({statut})")
+        return {"lot": lot, "reponse": r, "protection": soustraitant.protection,
+                "trame": soustraitant.trames[0] if demo and soustraitant.trames else None}
+
+    # --- Agent IA : chaque intervention est demandée par une personne habilitée et journalisée ---
+
+    def noter_ia(c, demandeur, tache, resultat):
+        robot = {"nom": "Agent IA", "identifiant": "agent-ia", "role": "agent_ia", "service": demandeur["service"]}
+        par = demandeur["nom"] or "un usager"
+        base.journaliser(c, maintenant(), robot, tache, moteur.Decision(
+            True, f"À la demande de {par}. Rédaction : {resultat['redacteur']}"))
+
+    def ouvrir_tache(c, request, tache):
+        return acteur(c, request, *ia.TACHES[tache])
+
+    @app.post("/api/ia/pseudonymiser")
+    def ia_pseudonymiser(corps: Texte, request: Request):
+        with base.ouvrir() as c:
+            a = ouvrir_tache(c, request, "pseudonymisation")
+        r = ia.pseudonymiser(modele, corps.texte)
+        with base.ouvrir() as c:
+            noter_ia(c, a, "pseudonymisation", r)
+        return r
+
+    @app.post("/api/ia/journal")
+    def ia_journal(request: Request):
+        with base.ouvrir() as c:
+            a = ouvrir_tache(c, request, "analyse du journal")
+            lignes = visibles(c, a)[0]
+        r = ia.analyser_journal(modele, lignes, a["role"] == "usager")
+        with base.ouvrir() as c:
+            noter_ia(c, a, "analyse du journal", r)
+        return r
+
+    @app.post("/api/ia/rapport")
+    def ia_rapport(corps: Texte, request: Request):
+        with base.ouvrir() as c:
+            a = ouvrir_tache(c, request, "rapport")
+        service, t = a["service"], maintenant()
+
+        def executer(outil):
+            with base.ouvrir() as c:
+                def compter(sql, *valeurs):
+                    return {l[0]: l[1] for l in c.execute(sql, valeurs)}
+                if outil == "statistiques":
+                    return preparer_lot(c, service)["tableaux"]
+                if outil == "activite":
+                    return compter("SELECT action || ' ' || decision, COUNT(*) FROM coffre.journal WHERE service = ? GROUP BY 1",
+                                   service)
+                if outil == "echeances":
+                    return {"dossiers_echus_a_purger": c.execute(
+                        "SELECT COUNT(*) FROM dossiers WHERE service=? AND expire_le<=?", (service, t)).fetchone()[0],
+                        "echeance_sous_30_jours": c.execute(
+                        "SELECT COUNT(*) FROM dossiers WHERE service=? AND expire_le>? AND expire_le<=?",
+                        (service, t, t + 30 * 86400)).fetchone()[0]}
+                return {"partages_actifs": c.execute(
+                    "SELECT COUNT(*) FROM coffre.partages s JOIN dossiers d ON d.id=s.dossier_id WHERE d.service=? AND s.expire_le>?",
+                    (service, t)).fetchone()[0],
+                    "acces_exceptionnels": compter("SELECT etat, COUNT(*) FROM coffre.exceptions WHERE service=? GROUP BY 1", service)}
+
+        question = ia.pseudonymiser(modele, corps.texte)["texte"]
+        r = ia.rapport(modele, question, executer)
+        with base.ouvrir() as c:
+            noter_ia(c, a, "rapport", r)
+        return r
+
+    @app.post("/api/ia/audit")
+    def ia_audit(corps: Audit, request: Request):
+        with base.ouvrir() as c:
+            a = ouvrir_tache(c, request, "audit de minimisation")
+        champs = list(dict.fromkeys(x.strip()[:60] for x in corps.champs if x.strip()))
+        if not champs:
+            raise Refus(422, "Indiquez au moins un champ")
+        r = ia.auditer(modele, corps.finalite, champs)
+        with base.ouvrir() as c:
+            noter_ia(c, a, "audit de minimisation", r)
+        return r
+
     # --- Accès exceptionnels : demandés par l'un, validés par l'autre, limités dans le temps ---
 
     @app.post("/api/exceptions", status_code=201)
     def demander(corps: DemandeException, request: Request):
+        with base.ouvrir() as c:
+            acteur(c, request, "agent")
+        # L'agent IA masque noms et numéros avant l'enregistrement : le journal n'en contient pas.
+        masque = ia.pseudonymiser(modele, corps.justification)
         with base.ouvrir() as c:
             a, dossier = acteur(c, request), trouver(c, corps.dossier_id)
             regle = regles[dossier["service"]]
@@ -370,8 +566,10 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
             trancher(c, a, "demande d'accès exceptionnel", d, dossier, corps.finalite, regle["version"])
             c.execute("""INSERT INTO coffre.exceptions(dossier_id, service, agent_id, finalite, justification, demande_le)
                          VALUES(?,?,?,?,?,?)""", (corps.dossier_id, dossier["service"], a["id"], corps.finalite,
-                                                  corps.justification, maintenant()))
-        return {"ok": True}
+                                                  masque["texte"], maintenant()))
+            if masque["masques"]:
+                noter_ia(c, a, "pseudonymisation", masque)
+        return {"ok": True, "justification": masque["texte"], "masques": masque["masques"]}
 
     @app.get("/api/exceptions")
     def lister_exceptions(request: Request):
@@ -416,20 +614,29 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
 
     # --- « Qui a vu mes données ? » ---
 
+    def visibles(c, a):
+        lignes, tete = base.lire_journal(c)
+        integrite = cles.verifier_journal(lignes, tete)
+        if a["role"] == "usager":
+            p = set(pseudonymes(a))
+            depuis = {}  # premier dépôt dans chaque service : les envois suivants concernent aussi l'usager
+            for l in lignes:
+                if l["pseudonyme"] in p:
+                    depuis.setdefault(l["service"], l["id"])
+            return [l for l in lignes if l["pseudonyme"] in p
+                    or (l["action"] == ENVOI and l["id"] > depuis.get(l["service"], len(lignes)))], integrite
+        return [l for l in lignes if l["service"] == a["service"]], integrite
+
     @app.get("/api/journal")
     def journal(request: Request):
         """L'usager voit ses lignes, le superviseur celles de son service. L'intégrité porte sur le tout."""
         with base.ouvrir() as c:
             a = acteur(c, request, "usager", "superviseur")
-            lignes, tete = base.lire_journal(c)
-        integrite = cles.verifier_journal(lignes, tete)
-        if a["role"] == "usager":
-            p = set(pseudonymes(a))
-            lignes = [l for l in lignes if l["pseudonyme"] in p]
-        else:
-            lignes = [l for l in lignes if l["service"] == a["service"]]
+            lignes, integrite = visibles(c, a)
         return {"integrite": integrite, "entrees": [
-            {k: v for k, v in l.items() if k != "sceau"} for l in reversed(lignes[-200:])]}
+            {**{k: v for k, v in l.items() if k != "sceau"},
+             "vous": a["role"] == l["role"] == "usager" and l["acteur"] == a["identifiant"]}
+            for l in reversed(lignes[-200:])]}
 
     # --- Attaques simulées (mode démonstration uniquement) ---
 

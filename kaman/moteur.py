@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 CLES_REGLE = {"service", "version", "libelle", "responsable", "base_juridique",
-              "conservation_jours", "champs", "finalites", "statuts"}
+              "conservation_jours", "champs", "finalites", "statuts", "sous_traitance", "partage_max_jours"}
 
 
 @dataclass(frozen=True)
@@ -31,6 +31,9 @@ def charger_regles(dossier: Path) -> dict:
             inconnus = set(f["champs"]) - r["champs"].keys()
             if inconnus:
                 raise ValueError(f"{chemin.name} : finalité {nom}, champs inconnus {sorted(inconnus)}")
+        st = r["sous_traitance"]
+        if st["seuil"] < 5 or any("choix" not in r["champs"].get(c, {}) for c in st["champs"]):
+            raise ValueError(f"{chemin.name} : sous-traitance, seuil trop bas ou champ sans liste fermée")
         regles[r["service"]] = r
     if not regles:
         raise ValueError("Aucune règle trouvée")
@@ -82,6 +85,31 @@ def decider_lecture(regle, acteur, dossier, finalite, maintenant, autorisation=N
             return refus("Accès exceptionnel sans validation en cours")
         return Decision(True, "Accès exceptionnel validé par une autre personne", tuple(f["champs"]))
     return Decision(True, "Agent affecté, finalité conforme", tuple(f["champs"]))
+
+
+def decider_partage(regle, dossier, champs, jours, maintenant) -> Decision:
+    """L'usager ouvre lui-même certains champs à un autre usager, pour une durée limitée."""
+    if not champs or set(champs) - regle["champs"].keys():
+        return refus("Choisissez des champs de ce dossier")
+    if not 1 <= jours <= regle["partage_max_jours"]:
+        return refus(f"Durée de partage : 1 à {regle['partage_max_jours']} jours")
+    if maintenant >= dossier["expire_le"]:
+        return refus("Durée de conservation dépassée")
+    return Decision(True, f"Partage ouvert pour {jours} jour(s)", tuple(sorted(set(champs))))
+
+
+def decider_beneficiaire(dossier, partage, maintenant, champ=None) -> Decision:
+    """Accès d'un usager au dossier d'un autre. champ est renseigné pour une correction."""
+    if partage is None:
+        return refus("Dossier non partagé avec cet usager")
+    if maintenant >= min(partage["expire_le"], dossier["expire_le"]):
+        return refus("Partage expiré")
+    champs = tuple(partage["champs"].split(","))
+    if champ is not None:
+        if not partage["modifier"] or champ not in champs:
+            return refus("Partage sans droit de correction sur ce champ")
+        return Decision(True, "Correction par une personne autorisée par l'usager", (champ,))
+    return Decision(True, "Partage accordé par l'usager", champs)
 
 
 def decider_demande_exception(regle, acteur, dossier, finalite, maintenant) -> Decision:

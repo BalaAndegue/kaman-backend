@@ -1,15 +1,27 @@
 # Kaman, backend : mes données restent les miennes
 
 Prototype de l'équipe Kaman pour le hackathon « Privacy et Sécurité » (défi 1).
-Un usager confie ses données à un service public ; elles sont chiffrées dans son navigateur,
-chaque agent ne voit que ce que sa tâche exige, et l'usager lit lui-même le journal des accès.
+Un usager confie ses données à un service public ; elles sont chiffrées dans son navigateur, chaque agent
+ne voit que ce que sa tâche exige, et l'usager lit lui-même le journal des accès.
 
-Ce dépôt contient le backend (Python, FastAPI, SQLite) : règles, coffre de clés, journal et API.
-L'interface est dans [kaman-frontend](https://github.com/BalaAndegue/kaman-frontend).
-
+Ce dépôt contient le backend (Python, FastAPI, SQLite), le serveur du sous-traitant et l'agent IA.
+L'interface et l'application cliente sont dans [kaman-frontend](https://github.com/BalaAndegue/kaman-frontend).
 Toutes les données, personnes et organisations de la démonstration sont fictives.
 
-## Lancer
+## Les contraintes et leur réponse
+
+| Contrainte | Réponse | Code |
+|---|---|---|
+| Minimisation | Un champ absent de la règle du service est refusé | `moteur.py`, `regles/` |
+| Pseudonymisation | Pseudonyme différent par service ; textes libres masqués par l'agent IA | `coffre.py`, `ia.py` |
+| Contrôle d'accès | Rôle, dossier affecté, finalité, consentement, durée ; refus par défaut | `moteur.py` |
+| Chiffrement au repos | AES-256-GCM par champ, dans le navigateur ; clés dans un coffre séparé | `coffre.py` |
+| Chiffrement en transit | HTTPS, ou canal Kaman si le réseau est en HTTP | `canal.py`, `ca.py` |
+| Journalisation | Chaque décision, refus compris, scellée avec la précédente | `base.py` |
+| Partage par l'usager | Champs, droit de correction et durée choisis ; retrait immédiat | `app.py` |
+| Sous-traitant | Effectifs anonymisés seulement | `anonymisation.py`, `soustraitant.py` |
+
+## Installer
 
 Python 3.11 ou plus récent. Cloner les deux dépôts côte à côte :
 
@@ -19,21 +31,53 @@ git clone https://github.com/BalaAndegue/kaman-frontend.git
 cd kaman-backend
 python3 -m venv .venv && . .venv/bin/activate     # Windows : .venv\Scripts\activate
 pip install -r requirements.txt
-python3 -m kaman --demo --reinitialiser
 ```
 
-Ouvrir https://localhost:8443. Le certificat est auto-signé : le navigateur affiche un avertissement à
-accepter une fois. Une fois installé, le prototype fonctionne sans connexion Internet.
+## Lancer
 
-Le backend sert l'interface trouvée dans `../frontend` ou `../kaman-frontend` (sinon : `--interface CHEMIN/public`).
-Une seule origine : cookie `SameSite=Strict`, aucune ouverture CORS.
+### Réseau HTTP, avec le canal Kaman (démonstration principale)
 
-`--reinitialiser` efface les données de démonstration ; sans lui, elles sont conservées.
-`--duree-exception 30` raccourcit les accès exceptionnels pour montrer leur expiration en direct.
+Trois terminaux :
+
+```bash
+python3 -m kaman.soustraitant                                   # dans kaman-backend
+python3 -m kaman --demo --reinitialiser --http --sous-traitant http://localhost:8600 --duree-exception 60
+python3 client.py --serveur http://localhost:8080               # dans kaman-frontend
+```
+
+Ouvrir http://localhost:5173. Chaque onglet a son propre canal et sa propre session : on peut donc ouvrir
+un onglet par personne.
+
+Depuis un autre poste : ajouter `--hote 0.0.0.0` au serveur, copier `~/.kaman-ca/ca-racine.pem` sur ce poste par
+un moyen sûr (clé USB), puis `python3 client.py --serveur http://ADRESSE:8080 --racine ca-racine.pem`.
+
+### Réseau HTTPS
+
+```bash
+python3 -m kaman.soustraitant --https
+python3 -m kaman --demo --reinitialiser --sous-traitant https://localhost:8600
+```
+
+Ouvrir https://localhost:8443. Le certificat vient de notre CA : le navigateur affiche un avertissement tant que
+`ca-racine.pem` n'y est pas importé. L'application cliente évite cet avertissement.
+
+### Agent IA
+
+Il fonctionne sans modèle, avec des règles simples. L'essai avec un vrai modèle est en cours :
+seuls le mode par règles et des réponses simulées sont testés à ce jour. Pour un vrai modèle de langage, **sur cette machine** :
+
+```bash
+llama-server -m Qwen3-4B-Q4_K_M.gguf --port 8090 -c 4096        # détecté automatiquement
+# ou, avec Ollama :
+ollama pull qwen3:4b
+python3 -m kaman --demo --ia http://localhost:11434 --ia-modele qwen3:4b
+```
+
+### Comptes de démonstration
 
 | Compte | Rôle |
 |---|---|
-| amina | usagère |
+| amina, joseph | usagers |
 | paul | agent de mairie, reçoit les dossiers |
 | claire | agente de mairie, sans dossier affecté |
 | sophie | superviseure de la mairie |
@@ -43,50 +87,80 @@ Mot de passe commun : `demo-kaman-2026`. Ces comptes n'existent qu'avec `--demo`
 
 ## Déroulé de la démonstration (6 minutes)
 
-Préparer quatre fenêtres séparées (profils ou navigateurs différents, car la session est partagée
-entre onglets) : amina, claire, paul, sophie. Lancer avec `--duree-exception 30`.
+Cinq onglets connectés d'avance : amina, joseph, claire, paul, sophie. Réseau HTTP.
 
 | Temps | Qui | Action | À faire remarquer |
 |---|---|---|---|
-| 0:00 | amina | Nouvelle demande, ajouter le champ « religion », déposer | Refus du serveur : donnée inutile au service |
-| 0:50 | amina | Refaire la demande sans ce champ | Notice d'information ; chiffrement avant l'envoi |
-| 1:40 | claire | « Traiter la demande » sur le dossier | Refus : dossier non affecté |
-| 2:10 | paul | « Traiter la demande » | Pseudonyme et motif ; nom et contact masqués |
-| 2:40 | paul, sophie | Demander l'accès au contact, puis valider | Deux personnes, justification, compte à rebours |
-| 3:40 | amina | « Qui a vu mes données ? » | La tentative de Claire et la justification de Paul y sont |
-| 4:20 | amina | Attaques : voler la base, chercher le nom saisi | 0 occurrence dans le vrai fichier |
-| 5:00 | amina | Attaques : falsifier le journal | La rupture du sceau est localisée |
-| 5:30 | amina | Nouvelle demande, choisir l'université | Même moteur, autre fichier de règles |
+| 0:00 | amina | Déposer avec le champ « religion », puis sans | Minimisation ; chiffrement avant l'envoi |
+| 0:50 | claire, paul | « Traiter la demande » | Claire refusée ; Paul voit un pseudonyme et le motif |
+| 1:30 | paul, sophie | Demander le contact en citant le nom de l'usagère, puis valider | L'agent IA masque le nom ; deux personnes décident |
+| 2:20 | amina, joseph | Partager le téléphone avec joseph, qui le consulte ; retirer | L'usagère décide, pour un champ et une durée |
+| 3:10 | amina | « Qui a vu mes données ? », puis « Expliquer en clair » | Tout y est, refus compris |
+| 4:00 | sophie | Envoyer au sous-traitant ; demander un rapport à l'agent IA | Effectifs seulement ; catégorie rare retirée |
+| 5:00 | amina | Attaques : voler la base, falsifier le journal, écouter le réseau | Rien de lisible, même en HTTP |
 
-## Fonctionnement
+Avec un modèle local, une réponse de l'agent IA peut prendre plusieurs dizaines de secondes sur un portable :
+lancer le rapport de Sophie à l'avance.
+
+## Le canal Kaman, quand le réseau est en HTTP
 
 ```
-Navigateur de l'usager             Serveur                          Navigateur de l'agent
-chiffre chaque champ     ──►  moteur de règles ──► journal scellé
-(AES-256-GCM)                 donnees.db : valeurs chiffrées   ──►  déchiffre les seuls
-enveloppe la clé du champ     coffre : clés, comptes, journal       champs autorisés
-pour le coffre (RSA-OAEP)     ré-enveloppe la clé pour l'agent
+client                                                              serveur
+   │ 1. nombre aléatoire, clé ECDH éphémère  ─────────────────────►  │
+   │ ◄─────────────  certificat signé par la CA, clé ECDH éphémère,  │
+   │                 signature RSA-PSS de tout l'échange             │
+   │ 2. vérifie : CA, dates, nom, signature                          │
+   │      secret commun ──► HKDF ──► deux clés AES-256, une par sens │
+   │ 3. AES-256-GCM, messages numérotés  ◄────────────────────────►  │
 ```
 
-- **Règles** : un fichier JSON par service dans `kaman/regles/`. Ce qui n'est pas prévu est refusé.
-- **Coffre** : hors du dossier du projet (`~/.kaman-coffre`, ou `KAMAN_COFFRE`).
-- **Journal** : écrit avant la remise des clés, dans la même transaction. Chaque ligne est scellée
-  (HMAC-SHA-256) avec la précédente. Il ne contient pas les valeurs des dossiers, mais la
-  justification saisie par l'agent y figure.
-- **Pseudonymes** : différents d'un service à l'autre, donc non rapprochables.
-- **Effacement** : les valeurs et leurs clés sont supprimées et leurs octets réécrits.
+1. **Certificats.** Le serveur présente celui que la CA lui a délivré. Entre serveurs, les deux se présentent et se
+   vérifient. Un usager, lui, prouve son identité par mot de passe, à l'intérieur du canal.
+2. **Asymétrique.** ECDH P-256 éphémère, signé avec la clé du certificat. Le vol ultérieur de cette clé ne permet pas
+   de relire les échanges passés.
+3. **Symétrique.** Méthode, adresse, corps, réponse et session sont chiffrés. Un message rejoué ou modifié est refusé.
+
+En mode `--http`, toute requête hors du canal est refusée, et le serveur ne distribue pas l'interface : sur HTTP, un
+attaquant pourrait la modifier. C'est le rôle de l'application cliente, installée sur le poste avec la racine de la CA.
+En HTTPS, TLS suffit ; entre serveurs il est mutuel.
+
+Ce protocole est écrit pour le défi. En production, TLS 1.3 reste le bon choix dès qu'il est possible.
+
+## L'agent IA
+
+| Tâche | Ce qu'il reçoit | Garde-fou |
+|---|---|---|
+| Pseudonymiser un texte ou une justification | Ce texte | Il signale les noms ; le code remplace. Les règles s'appliquent toujours en plus |
+| Analyser le journal, l'expliquer à l'usager | Des actions comptées, agents sous alias | Les signaux d'alerte viennent de règles |
+| Rédiger un rapport sur la base | Des effectifs, anonymisés pour les dossiers | Quatre outils en lecture seule ; un nombre inventé fait rejeter le texte |
+| Contrôler la minimisation d'un formulaire | Une finalité et des noms de champs | Une donnée sensible n'est jamais déclarée nécessaire |
+
+Il n'ouvre aucun dossier et ne décide d'aucun accès. Ses interventions sont journalisées sous « Agent IA ». Le journal
+lui-même est écrit par le code, pas par le modèle : une preuve ne doit pas dépendre d'un texte généré.
+Le modèle est local car l'article 32 soumet à autorisation l'envoi de données personnelles à l'étranger ; une adresse
+distante est refusée au démarrage.
+
+## Anonymisation pour le sous-traitant
+
+Il reçoit des nombres de personnes par catégorie, jamais une ligne par personne. Une catégorie de moins de 5 personnes
+est retirée, et les effectifs sont arrondis au multiple de 5 inférieur. Pour compter, le coffre ouvre une rubrique et une
+seule, à liste fermée, déclarée dans la règle (motif ou filière) : c'est l'unique lecture faite par le serveur, et la
+notice l'annonce à l'usager.
 
 ## Lien avec la loi n° 2024/017 du 23 décembre 2024
 
 | Article | Exigence | Dans le prototype |
 |---|---|---|
+| 7, 15 | Confidentialité sur les réseaux, transmissions comprises | HTTPS ou canal Kaman |
 | 9 | Consentement, ou dérogation prévue | Base juridique par service ; retrait qui coupe l'accès |
 | 11 | Finalités déterminées | Champs et finalités fermés par la règle |
-| 12, 42 | Données exactes, rectification | Correction par l'usager, mot de passe redemandé |
+| 12, 42 | Données exactes, rectification | Correction par l'usager ou la personne qu'il autorise |
 | 13 | Conservation limitée | Accès bloqué à l'échéance, purge |
+| 16, 26, 30 | Garanties du sous-traitant | Données anonymisées, serveur authentifié |
 | 21 | Information lors de la collecte | Notice affichée avant le formulaire |
 | 22 (2) | Chiffrement et accès restreints | Chiffrement par champ, rôle et affectation |
 | 27 (1) | Constater qui a lu quoi, et quand | Journal scellé, consultable par l'usager |
+| 32 | Transfert à l'étranger soumis à autorisation | Modèle d'IA local |
 | 36 | Interconnexion encadrée | Pseudonymes distincts par service |
 | 37, 38 | Effacement | Destruction des valeurs et des clés |
 
@@ -94,16 +168,18 @@ Les bases juridiques et durées choisies sont des hypothèses de démonstration,
 
 ## Limites connues
 
-- Qui contrôle le serveur **et** le coffre peut ouvrir les données : ici, les deux tournent dans le même
-  processus. En production, le coffre irait sur une machine séparée ou un module matériel (HSM).
-- Le serveur distribue le code JavaScript : compromis, il pourrait en servir une version piégée.
+- Qui contrôle le serveur **et** le coffre peut ouvrir les données : ici, les deux tournent dans le même processus.
+  En production, le coffre irait sur une machine séparée ou un module matériel (HSM).
+- Pour la démonstration, la CA est sur la même machine que les serveurs, et il n'y a pas de liste de révocation.
+- En HTTPS sans l'application cliente, le serveur distribue le code JavaScript : compromis, il pourrait le piéger.
+- Le canal cache le contenu, pas l'adresse du serveur, la taille ni l'heure des messages.
 - Une base volée révèle encore des métadonnées : pseudonymes, statuts, dates, noms des champs.
-- Un agent autorisé peut recopier ce qu'il voit ; l'expiration efface l'écran, pas sa mémoire.
-- Le remplacement du coffre entier par une ancienne copie n'est pas détecté ; il faudrait publier
-  régulièrement le dernier sceau à l'extérieur.
-- Le serveur ne voit pas les valeurs : il contrôle les champs envoyés, pas leur contenu.
+- La pseudonymisation de texte libre peut manquer un nom : une relecture humaine reste nécessaire.
+- Le contrôle des rapports porte sur les nombres présents, pas sur le sens des phrases.
+- Comparer plusieurs envois successifs au sous-traitant peut encore révéler une tendance.
+- Une personne autorisée peut recopier ce qu'elle voit ; l'expiration efface l'écran, pas sa mémoire.
+- Le remplacement du coffre entier par une ancienne copie n'est pas détecté ; il faudrait publier le dernier sceau ailleurs.
 - Pas d'authentification à deux facteurs, de sauvegarde, ni de notification de violation (art. 22 (1)).
-- Sous Windows, les droits du dossier du coffre dépendent du compte utilisateur.
 
 ## Tests
 
@@ -111,5 +187,5 @@ Les bases juridiques et durées choisies sont des hypothèses de démonstration,
 python3 -m pytest -q
 ```
 
-Ils couvrent les scénarios T01 à T07 de la conception, les accès croisés entre services et la
-falsification du journal.
+Ils couvrent les scénarios T01 à T07 de la conception, le canal (rejeu, altération, faux serveur, certificat volé), le
+partage, l'anonymisation de serveur à serveur et les garde-fous de l'agent IA.
