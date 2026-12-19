@@ -1,0 +1,22 @@
+{
+  "service": "mairie",
+  "version": "1.0",
+  "libelle": "Mairie (fictive) : demande de rendez-vous",
+  "responsable": "Mairie de démonstration",
+  "base_juridique": {
+    "type": "mission_interet_public",
+    "libelle": "Mission d'intérêt public",
+    "reference": "Loi n° 2024/017, art. 9 (2)"
+  },
+  "conservation_jours": 90,
+  "champs": {
+    "nom": {"libelle": "Nom complet"},
+    "contact": {"libelle": "Téléphone ou e-mail"},
+    "motif": {"libelle": "Motif du rendez-vous", "choix": ["Acte de naissance", "Légalisation de signature", "Mariage", "Autre démarche"]}
+  },
+  "finalites": {
+    "traiter_demande": {"libelle": "Traiter la demande", "champs": ["motif"], "exceptionnel": false},
+    "contacter_usager": {"libelle": "Contacter l'usager", "champs": ["nom", "contact"], "exceptionnel": true}
+  },
+  "statuts": ["en attente", "confirmé", "clôturé"]
+}
