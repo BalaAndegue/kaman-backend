@@ -23,6 +23,7 @@ from .base import Base, Refus
 from .canal import CanalRefuse, ClientServeur
 from .ca import CertificatRefuse
 from .coffre import Coffre, hacher, verifier
+from .demo import COMPTES, MOT_DE_PASSE
 
 ICI = Path(__file__).parent
 DUREE_SESSION = 3600
@@ -125,7 +126,7 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
             return JSONResponse({"erreur": "Origine refusée"}, 403)
         reponse = await suite(request)
         reponse.headers["Content-Security-Policy"] = (
-            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; "
+            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; font-src 'self'; "
             "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
         reponse.headers["X-Content-Type-Options"] = "nosniff"
         reponse.headers["Referrer-Policy"] = "no-referrer"
@@ -251,6 +252,8 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
     def config():
         return {"demo": demo, "cle_coffre": cles.publique, "regles": regles,
                 "duree_exception": duree_exception,
+                "mot_de_passe_demo": MOT_DE_PASSE if demo else None,
+                "comptes_demo": [{"identifiant": i, "role": r} for i, r, _, _ in COMPTES] if demo else [],
                 "ia": modele.disponible(), "soustraitant": soustraitant.protection if soustraitant else None}
 
     @app.get("/api/moi")
