@@ -301,8 +301,9 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
                 lignes = c.execute(f"SELECT * FROM dossiers WHERE pseudonyme IN ({','.join('?' * len(p))})"
                                    " ORDER BY cree_le DESC", p).fetchall()
             else:
-                lignes = c.execute("SELECT * FROM dossiers WHERE service = ? ORDER BY cree_le DESC",
-                                   (a["service"],)).fetchall()
+                # Moindre privilège : un agent ne voit même pas l'existence des dossiers des autres.
+                lignes = c.execute("""SELECT * FROM dossiers WHERE service = ? AND (? = 'superviseur' OR agent_id = ?)
+                                      ORDER BY cree_le DESC""", (a["service"], a["role"], a["id"])).fetchall()
         return [{**{k: l[k] for k in ("id", "service", "pseudonyme", "statut", "cree_le", "expire_le")},
                  "consentement": bool(l["consentement"]), "affecte": l["agent_id"] == a["id"],
                  "expire": l["expire_le"] <= maintenant()} for l in lignes]
@@ -516,7 +517,7 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
                 if outil == "statistiques":
                     return preparer_lot(c, service)["tableaux"]
                 if outil == "activite":
-                    return compter("SELECT action || ' ' || decision, COUNT(*) FROM coffre.journal WHERE service = ? GROUP BY 1",
+                    return compter("SELECT 'opérations de ' || action || CASE decision WHEN 'refusé' THEN ' bloquées' ELSE ' réalisées' END, COUNT(*) FROM coffre.journal WHERE service = ? GROUP BY 1",
                                    service)
                 if outil == "echeances":
                     return {"dossiers_echus_a_purger": c.execute(
@@ -657,6 +658,17 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
             mot = corps.recherche.strip()
             trouves = octets.lower().count(mot.lower().encode()) if mot else None
             return {"octets": len(octets), "occurrences": trouves, "lignes": lignes}
+
+        @app.post("/api/demo/dossier-d-un-autre")
+        def dossier_d_un_autre(request: Request):
+            """Suppose que l'agent a obtenu l'identifiant d'un dossier qui ne lui est pas affecté."""
+            with base.ouvrir() as c:
+                a = acteur(c, request, "agent")
+                l = c.execute("SELECT id, pseudonyme FROM dossiers WHERE agent_id != ? ORDER BY cree_le DESC LIMIT 1",
+                              (a["id"],)).fetchone()
+            if l is None:
+                raise Refus(409, "Aucun dossier d'un autre agent")
+            return dict(l)
 
         @app.post("/api/demo/falsifier-journal")
         def falsifier():

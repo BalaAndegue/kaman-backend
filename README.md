@@ -63,8 +63,7 @@ Ouvrir https://localhost:8443. Le certificat vient de notre CA : le navigateur a
 
 ### Agent IA
 
-Il fonctionne sans modèle, avec des règles simples. L'essai avec un vrai modèle est en cours :
-seuls le mode par règles et des réponses simulées sont testés à ce jour. Pour un vrai modèle de langage, **sur cette machine** :
+Il fonctionne sans modèle, avec des règles simples. Pour un vrai modèle de langage, **sur cette machine** :
 
 ```bash
 llama-server -m Qwen3-4B-Q4_K_M.gguf --port 8090 -c 4096        # détecté automatiquement
@@ -79,7 +78,7 @@ python3 -m kaman --demo --ia http://localhost:11434 --ia-modele qwen3:4b
 |---|---|
 | amina, joseph | usagers |
 | paul | agent de mairie, reçoit les dossiers |
-| claire | agente de mairie, sans dossier affecté |
+| claire | agente de mairie, n'a pas accès aux dossiers de Paul |
 | sophie | superviseure de la mairie |
 | daniel, esther | agent et superviseure de l'université |
 
@@ -92,15 +91,62 @@ Cinq onglets connectés d'avance : amina, joseph, claire, paul, sophie. Réseau 
 | Temps | Qui | Action | À faire remarquer |
 |---|---|---|---|
 | 0:00 | amina | Déposer avec le champ « religion », puis sans | Minimisation ; chiffrement avant l'envoi |
-| 0:50 | claire, paul | « Traiter la demande » | Claire refusée ; Paul voit un pseudonyme et le motif |
+| 0:50 | claire, paul | Claire : Attaques, dossier d'un collègue. Paul : « Traiter la demande » | Claire refusée ; Paul voit un pseudonyme, le motif et la commune |
 | 1:30 | paul, sophie | Demander le contact en citant le nom de l'usagère, puis valider | L'agent IA masque le nom ; deux personnes décident |
 | 2:20 | amina, joseph | Partager le téléphone avec joseph, qui le consulte ; retirer | L'usagère décide, pour un champ et une durée |
 | 3:10 | amina | « Qui a vu mes données ? », puis « Expliquer en clair » | Tout y est, refus compris |
 | 4:00 | sophie | Envoyer au sous-traitant ; demander un rapport à l'agent IA | Effectifs seulement ; catégorie rare retirée |
-| 5:00 | amina | Attaques : voler la base, falsifier le journal, écouter le réseau | Rien de lisible, même en HTTP |
+| 5:00 | amina | Attaques : voler la base, falsifier le journal ; montrer la fenêtre de l'espion | Rien de lisible, même en HTTP |
 
 Avec un modèle local, une réponse de l'agent IA peut prendre plusieurs dizaines de secondes sur un portable :
 lancer le rapport de Sophie à l'avance.
+
+## La base de données
+
+SQLite, en deux fichiers : `donnees/donnees.db` (dossiers, valeurs chiffrées) et `~/.kaman-coffre/coffre.db` (clés, comptes,
+journal). Aucun serveur à installer. Pour un vrai service, PostgreSQL remplacerait SQLite : plusieurs machines, rôles SQL séparés.
+
+Avec `--demo`, elle contient 551 dossiers fictifs (401 en mairie, 150 à l'université) et environ 1 600 lignes de journal.
+Les noms viennent de Wikidata (CC0) et les communes de Yaoundé sont pondérées par leur population au recensement de 2005
+(BUCREP). Les personnes sont composées au hasard : aucune liste nominative réelle n'est utilisée. La répartition des motifs
+et des filières est une hypothèse de l'équipe. Détail des sources : `kaman/jeu/sources.json`.
+
+## Moindre privilège
+
+| Acteur | Peut | Ne peut pas |
+|---|---|---|
+| Usager | Lire, corriger, partager, effacer ses dossiers | Voir ceux des autres sans partage |
+| Agent | Voir ses dossiers, sous pseudonyme ; lire motif et commune | Voir les dossiers d'un collègue ; lire nom ou contact sans validation |
+| Superviseur | Valider, purger, voir statuts et journal du service | Lire le contenu d'un dossier |
+| Bénéficiaire d'un partage | Lire les champs ouverts, jusqu'à la date prévue | Repartager, effacer |
+| Sous-traitant | Recevoir des effectifs | Interroger la base |
+| Agent IA | Lire des effectifs et un journal sous alias | Ouvrir un dossier, décider, écrire |
+
+## Capturer le réseau et prouver le chiffrement
+
+L'espion se place entre le client et le serveur, sans droits root :
+
+```bash
+python3 -m outils.espion --ecoute 8081 --vers 8080 --mots Amina 699112233 demo-kaman-2026
+python3 client.py --serveur http://localhost:8081       # dans kaman-frontend : le client passe par l'espion
+```
+
+Il commence par un envoi témoin **non protégé**, qu'il lit entièrement, puis montre le trafic réel. `capture.pcap` s'ouvre
+dans Wireshark (clic droit, Suivre, Flux TCP). Pour capturer directement avec Wireshark ou tcpdump :
+
+```bash
+sudo tcpdump -i lo -A 'tcp port 8080'
+```
+
+De serveur à serveur : `python3 -m outils.espion --ecoute 8601 --vers 8600 --pcap capture-serveurs.pcap`, et lancer Kaman avec
+`--sous-traitant http://localhost:8601`.
+
+Le script de preuves cherche les données de toutes les personnes fictives dans la base, le coffre, les fichiers du
+sous-traitant et la capture :
+
+```bash
+python3 -m outils.preuves --capture capture.pcap --mots "Amina Exemple" 699112233
+```
 
 ## Le canal Kaman, quand le réseau est en HTTP
 
@@ -143,9 +189,9 @@ distante est refusée au démarrage.
 ## Anonymisation pour le sous-traitant
 
 Il reçoit des nombres de personnes par catégorie, jamais une ligne par personne. Une catégorie de moins de 5 personnes
-est retirée, et les effectifs sont arrondis au multiple de 5 inférieur. Pour compter, le coffre ouvre une rubrique et une
-seule, à liste fermée, déclarée dans la règle (motif ou filière) : c'est l'unique lecture faite par le serveur, et la
-notice l'annonce à l'usager.
+est retirée, et les effectifs sont arrondis au multiple de 5 inférieur. Pour compter, le coffre ouvre seulement
+les rubriques à liste fermée déclarées dans la règle (motif et commune, ou filière) : c'est l'unique lecture faite par le
+serveur.
 
 ## Lien avec la loi n° 2024/017 du 23 décembre 2024
 
@@ -170,11 +216,13 @@ Les bases juridiques et durées choisies sont des hypothèses de démonstration,
 
 - Qui contrôle le serveur **et** le coffre peut ouvrir les données : ici, les deux tournent dans le même processus.
   En production, le coffre irait sur une machine séparée ou un module matériel (HSM).
+- La clé du coffre est protégée par les droits du fichier, pas par une phrase secrète.
 - Pour la démonstration, la CA est sur la même machine que les serveurs, et il n'y a pas de liste de révocation.
 - En HTTPS sans l'application cliente, le serveur distribue le code JavaScript : compromis, il pourrait le piéger.
 - Le canal cache le contenu, pas l'adresse du serveur, la taille ni l'heure des messages.
 - Une base volée révèle encore des métadonnées : pseudonymes, statuts, dates, noms des champs.
-- La pseudonymisation de texte libre peut manquer un nom : une relecture humaine reste nécessaire.
+- La pseudonymisation de texte libre peut manquer un nom, surtout écrit en minuscules, ou masquer un mot ordinaire à
+  majuscule : une relecture humaine reste nécessaire. Essayée avec Qwen3 4B sur un portable : 5 à 60 secondes par tâche.
 - Le contrôle des rapports porte sur les nombres présents, pas sur le sens des phrases.
 - Comparer plusieurs envois successifs au sous-traitant peut encore révéler une tendance.
 - Une personne autorisée peut recopier ce qu'elle voit ; l'expiration efface l'écran, pas sa mémoire.

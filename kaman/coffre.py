@@ -3,7 +3,7 @@
 Les valeurs sont chiffrées dans le navigateur (AES-256-GCM, une clé par champ). Le serveur ne
 reçoit que le chiffré et la clé du champ, elle-même enveloppée pour le coffre (RSA-OAEP).
 À la lecture, le coffre ré-enveloppe la clé pour le navigateur demandeur : aucune valeur
-en clair ne passe par le serveur. Seule exception, les rubriques à liste fermée (motif, filière)
+en clair ne passe par le serveur. Seule exception, les rubriques à liste fermée (motif, commune, filière)
 que la règle déclare pour les statistiques anonymisées : voir ouvrir_categorie.
 """
 import base64

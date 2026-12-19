@@ -19,7 +19,8 @@
     "filiere": {
       "libelle": "Filière",
       "choix": [
-        "Informatique",
+        "Génie informatique",
+        "Réseaux et télécommunications",
         "Génie civil",
         "Gestion",
         "Droit"

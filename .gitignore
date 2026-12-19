@@ -5,3 +5,4 @@ __pycache__/
 *.db
 *.pem
 donnees-soustraitant/
+capture*.pcap

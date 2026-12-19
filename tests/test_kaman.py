@@ -17,7 +17,8 @@ from kaman.demo import MOT_DE_PASSE, chiffrer, garnir
 PRIVEE = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 PUBLIQUE = b64(PRIVEE.public_key().public_bytes(
     serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo))
-MAIRIE = {"nom": "Amina Test", "contact": "699 11 22 33", "motif": "Mariage"}
+MAIRIE = {"nom": "Amina Test", "contact": "699 11 22 33", "motif": "Acte de mariage", "commune": "Yaoundé III"}
+LU = {"motif": "Acte de mariage", "commune": "Yaoundé III"}
 UNIV = {"nom": "Amina Test", "numero_etudiant": "SJ-001", "filiere": "Droit"}
 
 
@@ -51,8 +52,9 @@ def client(appli):
 def deposer(c, service="mairie", champs=None, consentement=False):
     champs, i = champs or (MAIRIE if service == "mairie" else UNIV), str(uuid.uuid4())
     cle = c.get("/api/config").json()["cle_coffre"]
+    version = c.get("/api/config").json()["regles"][service]["version"]
     return i, c.post("/api/dossiers", json={
-        "id": i, "service": service, "regle_version": "1.1", "consentement": consentement,
+        "id": i, "service": service, "regle_version": version, "consentement": consentement,
         "champs": {k: chiffrer(cle, i, k, v) for k, v in champs.items()}})
 
 
@@ -74,8 +76,9 @@ def test_t02_agent_affecte_voit_le_minimum(client):
     i, r = deposer(client("amina"))
     assert r.status_code == 201
     paul = client("paul")
-    assert lire(paul, i, "traiter_demande") == {"motif": "Mariage"}
+    assert lire(paul, i, "traiter_demande") == LU
     ligne = next(l for l in paul.get("/api/dossiers").json() if l["id"] == i)
+    assert all(l["id"] != i for l in client("claire").get("/api/dossiers").json())  # moindre privilège
     assert ligne["pseudonyme"].startswith("USG-") and "agent_id" not in ligne
 
 
@@ -213,7 +216,7 @@ def test_chiffrement_invalide_refuse(client):
     amina = client("amina")
     i = str(uuid.uuid4())
     v = {"iv": "A" * 16, "chiffre": "A" * 24, "cle": "A" * 512}
-    r = amina.post("/api/dossiers", json={"id": i, "service": "mairie", "regle_version": "1.1",
+    r = amina.post("/api/dossiers", json={"id": i, "service": "mairie", "regle_version": "1.2",
                                           "champs": {k: v for k in MAIRIE}})
     assert r.status_code == 422
 

@@ -1,6 +1,6 @@
 {
   "service": "mairie",
-  "version": "1.1",
+  "version": "1.2",
   "libelle": "Mairie (fictive) : demande de rendez-vous",
   "responsable": "Mairie de démonstration",
   "base_juridique": {
@@ -16,12 +16,26 @@
     "contact": {
       "libelle": "Téléphone ou e-mail"
     },
+    "commune": {
+      "libelle": "Commune de résidence",
+      "choix": [
+        "Yaoundé I",
+        "Yaoundé II",
+        "Yaoundé III",
+        "Yaoundé IV",
+        "Yaoundé V",
+        "Yaoundé VI",
+        "Yaoundé VII",
+        "Autre commune"
+      ]
+    },
     "motif": {
       "libelle": "Motif du rendez-vous",
       "choix": [
         "Acte de naissance",
         "Légalisation de signature",
-        "Mariage",
+        "Acte de mariage",
+        "Acte de décès",
         "Autre démarche"
       ]
     }
@@ -30,7 +44,8 @@
     "traiter_demande": {
       "libelle": "Traiter la demande",
       "champs": [
-        "motif"
+        "motif",
+        "commune"
       ],
       "exceptionnel": false
     },
@@ -52,7 +67,8 @@
     "destinataire": "Prestataire de statistiques (fictif)",
     "finalite": "Statistiques de fréquentation",
     "champs": [
-      "motif"
+      "motif",
+      "commune"
     ],
     "seuil": 5
   },

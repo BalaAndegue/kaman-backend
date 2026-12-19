@@ -88,6 +88,9 @@ CIVILITE = re.compile(rf"\b(?:M\.|Mr|Mme|Mlle|Dr|Pr|Me|Monsieur|Madame|Mademoise
 SUITE = re.compile(rf"\b({MAJ}(?:\s+{MAJ})+)")
 DEBUT = {"le", "la", "les", "un", "une", "appeler", "contacter", "prévenir", "rappeler", "joindre", "informer",
          "bonjour", "cher", "chère", "monsieur", "madame", "mme", "mademoiselle", "docteur", "maître", "dossier"}
+# Filet de sécurité : un mot à majuscule en pleine phrase est masqué même si le modèle l'ignore ou a été manipulé.
+ISOLE = re.compile(r"(?<=[a-zà-öø-ÿ,;:] )" + MAJ)
+COURANTS = {"mairie", "université", "état", "cameroun", "autorité", "kaman", "madame", "monsieur", "mme", "mlle"}
 SCHEMA_NOMS = {"type": "object", "additionalProperties": False, "required": ["personnes", "lieux"], "properties": {
     "personnes": {"type": "array", "maxItems": 20, "items": {"type": "string"}},
     "lieux": {"type": "array", "maxItems": 20, "items": {"type": "string"}}}}
@@ -121,6 +124,11 @@ def pseudonymiser(modele: Modele, texte: str) -> dict:
                 nom = _sans_debut(nom.strip()) if isinstance(nom, str) else ""
                 if len(nom) >= 2 and re.search(rf"(?<!\w){re.escape(nom)}(?!\w)", texte):
                     trouves.setdefault(nom, genre)
+    connus = " ".join(trouves).split()
+    for m in ISOLE.finditer(texte):
+        mot = m.group()
+        if mot not in connus and mot.lower() not in COURANTS and not (mot.isupper() and len(mot) <= 4):
+            trouves.setdefault(mot, "NOM")
     compteur, etiquettes = Counter(), {}
     for nom in sorted(trouves, key=texte.index):
         compteur[trouves[nom]] += 1
@@ -185,8 +193,8 @@ def analyser_journal(modele: Modele, lignes: list, pour_usager: bool) -> dict:
     alias = {a: f"AGENT_{i}" for i, a in enumerate(acteurs, 1)}
     accords = Counter((l["acteur"], l["action"]) for l in lignes if l["acteur"] in alias and l["decision"] == "autorisé")
     refus = Counter(l["acteur"] for l in lignes if l["acteur"] in alias and l["decision"] == "refusé")
-    donnees = {"actions_autorisees": [{"qui": alias[q], "action": a, "nombre": n} for (q, a), n in accords.items()],
-               "acces_refuses": [{"qui": alias[q], "nombre": n} for q, n in refus.items()],
+    donnees = {"actions_deja_effectuees": [f"{alias[q]} a effectué {n} fois : {a}" for (q, a), n in accords.items()],
+               "tentatives_bloquees": [f"{alias[q]} a été bloqué {n} fois, sans voir aucune donnée" for q, n in refus.items()],
                "signaux": [{**s, "acteur": alias[s["acteur"]]} for s in releve]}
     if not acteurs:
         secours = "Aucun agent n'a consulté ces données."
@@ -199,7 +207,7 @@ def analyser_journal(modele: Modele, lignes: list, pour_usager: bool) -> dict:
     if acteurs:
         r = _rediger(modele, ("Explique à un usager, en le vouvoyant, qui a agi sur ses données." if pour_usager else
                               "Résume pour le superviseur l'activité des agents, puis ce qu'il doit vérifier en priorité.")
-                     + " Trois à cinq phrases. Un accès refusé n'a ouvert aucune donnée. Garde les noms AGENT_1, AGENT_2 tels quels.",
+                     + " Trois à cinq phrases, au passé. Garde les noms AGENT_1, AGENT_2 tels quels.",
                      donnees, secours)
         inverse = {v: k for k, v in alias.items()}
         r["texte"] = re.sub(r"AGENT_\d+", lambda m: inverse.get(m.group(), m.group()), r["texte"])
@@ -258,10 +266,13 @@ def rapport(modele: Modele, question: str, executer) -> dict:
     """executer(outil) est fourni par le serveur et ne renvoie que des effectifs."""
     outils = choisir_outils(modele, question)
     donnees = {o: executer(o) for o in outils}
-    r = _rediger(modele, "Rédige un rapport pour le superviseur d'un service public qui répond à la question. Les effectifs "
-                 "des statistiques sont arrondis au multiple de 5 inférieur : dis « environ ». "
-                 "Si les données ne répondent pas à la question, dis-le.",
-                 {"question": question, "donnees": donnees}, "\n".join(_enumerer({TITRES[o]: d for o, d in donnees.items()})))
+    lisibles = dict(donnees)
+    if "statistiques" in lisibles:  # l'arrondi est écrit dans les données, pas laissé au modèle
+        lisibles["statistiques"] = {nom: {c: f"environ {n}" for c, n in t["effectifs"].items()}
+                                    for nom, t in donnees["statistiques"].items()}
+    r = _rediger(modele, "Rédige un rapport pour le superviseur d'un service public qui répond à la question. Recopie "
+                 "« environ » devant les nombres qui le portent. Si les données ne répondent pas à la question, dis-le.",
+                 {"question": question, "donnees": lisibles}, "\n".join(_enumerer({TITRES[o]: d for o, d in donnees.items()})))
     return {**r, "outils": outils, "donnees": donnees}
 
 
