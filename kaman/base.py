@@ -28,6 +28,9 @@ CREATE TABLE IF NOT EXISTS coffre.partages(
   id INTEGER PRIMARY KEY, dossier_id TEXT NOT NULL, proprietaire_id INTEGER NOT NULL,
   beneficiaire_id INTEGER NOT NULL, champs TEXT NOT NULL, modifier INTEGER NOT NULL, expire_le INTEGER NOT NULL,
   UNIQUE(dossier_id, beneficiaire_id));
+CREATE TABLE IF NOT EXISTS coffre.signalements(
+  id INTEGER PRIMARY KEY, journal_id INTEGER UNIQUE NOT NULL, dossier_id TEXT NOT NULL, service TEXT NOT NULL,
+  motif TEXT NOT NULL, reponse TEXT, cree_le INTEGER NOT NULL, repondu_le INTEGER);
 CREATE TABLE IF NOT EXISTS coffre.journal(
   id INTEGER PRIMARY KEY, date INTEGER NOT NULL, acteur TEXT NOT NULL, role TEXT NOT NULL,
   action TEXT NOT NULL, dossier_id TEXT, service TEXT, pseudonyme TEXT, champs TEXT NOT NULL,

@@ -17,6 +17,42 @@ def chercher(octets: bytes, valeurs) -> list:
     return [v for v in valeurs if v.encode() in octets]
 
 
+def verifier(donnees: Path, coffre: Path, lots: Path, capture: Path | None = None, mots=()) -> list:
+    """Renvoie une liste de contrôles : titre, valeurs lisibles trouvées, nombre de valeurs recherchées."""
+    gens = personnes()
+    identifiantes = {v for x in gens for k, v in x["valeurs"].items() if k in ("nom", "contact", "numero_etudiant")}
+    identifiantes |= set(mots)
+    toutes = identifiantes | {v for x in gens for v in x["valeurs"].values()}
+    r = []
+
+    def controle(titre, octets, valeurs):
+        r.append({"titre": titre, "lisibles": chercher(octets, valeurs), "recherchees": len(valeurs)})
+
+    if donnees.is_file():
+        controle("Au repos, base métier", donnees.read_bytes(), toutes)
+    if coffre.is_file():
+        controle("Au repos, coffre (clés, journal)", coffre.read_bytes(), identifiantes)
+    if lots.is_file():
+        octets = lots.read_bytes()
+        controle("Chez le sous-traitant, identités", octets, identifiantes)
+        if donnees.is_file():
+            c = sqlite3.connect(f"file:{donnees}?mode=ro", uri=True, timeout=5)
+            controle("Chez le sous-traitant, pseudonymes", octets, {l[0] for l in c.execute("SELECT DISTINCT pseudonyme FROM dossiers")})
+            c.close()
+        effectifs = [v for l in octets.decode().splitlines() for t in json.loads(l)["tableaux"].values() for v in t["effectifs"].values()]
+        r.append({"titre": "Chez le sous-traitant, groupes de moins de 5 personnes",
+                  "lisibles": [str(v) for v in effectifs if v < 5], "recherchees": len(effectifs)})
+    if capture and capture.is_file():
+        controle("Sur le réseau (capture)", capture.read_bytes(), toutes)
+    return r
+
+
+def temoin() -> tuple:
+    """La même recherche dans les mêmes données, non chiffrées : elle doit tout retrouver."""
+    toutes = {v for x in personnes() for v in x["valeurs"].values()}
+    return len(chercher(json.dumps([x["valeurs"] for x in personnes()], ensure_ascii=False).encode(), toutes)), len(toutes)
+
+
 def main():
     p = argparse.ArgumentParser(prog="outils.preuves")
     p.add_argument("--donnees", type=Path, default=Path("donnees/donnees.db"))
@@ -25,42 +61,16 @@ def main():
     p.add_argument("--capture", type=Path)
     p.add_argument("--mots", nargs="*", default=[], help="valeurs saisies pendant la démonstration")
     a = p.parse_args()
-    identifiantes = {v for x in personnes() for k, v in x["valeurs"].items() if k in ("nom", "contact", "numero_etudiant")}
-    identifiantes |= set(a.mots)
-    toutes = identifiantes | {v for x in personnes() for v in x["valeurs"].values()}
-    echecs = 0
-
-    def controle(titre, octets, valeurs):
-        nonlocal echecs
-        vus = chercher(octets, valeurs)
-        echecs += bool(vus)
-        print(f"{'ÉCHEC' if vus else 'OK   '}  {titre} : {len(vus)} valeur lisible sur {len(valeurs)} recherchées"
-              + (f" ({', '.join(vus[:3])}…)" if vus else ""))
-
-    temoin = json.dumps([x["valeurs"] for x in personnes()], ensure_ascii=False).encode()
-    n = len(chercher(temoin, toutes - set(a.mots)))
-    print(f"Témoin : dans un fichier non chiffré, la même recherche retrouve {n} valeurs sur {len(toutes - set(a.mots))}.\n")
     if not a.donnees.is_file():
         sys.exit(f"Base absente : {a.donnees}. Lancez d'abord : python3 -m kaman --demo")
-    base = a.donnees.read_bytes()
-    controle("Au repos, base métier", base, toutes)
-    if a.coffre.is_file():
-        controle("Au repos, coffre (clés, journal)", a.coffre.read_bytes(), identifiantes)
-    if a.lots.is_file():
-        lots = a.lots.read_bytes()
-        controle("Chez le sous-traitant", lots, identifiantes)
-        c = sqlite3.connect(f"file:{a.donnees}?mode=ro", uri=True)
-        controle("Chez le sous-traitant, pseudonymes", lots, {l[0] for l in c.execute("SELECT DISTINCT pseudonyme FROM dossiers")})
-        c.close()
-        petits = [v for l in lots.decode().splitlines() for t in json.loads(l)["tableaux"].values()
-                  for v in t["effectifs"].values() if v < 5]
-        echecs += bool(petits)
-        print(f"{'ÉCHEC' if petits else 'OK   '}  Chez le sous-traitant, groupes de moins de 5 personnes : {len(petits)}")
-    else:
-        print("-      Sous-traitant : aucun lot reçu pour l'instant")
-    if a.capture:
-        controle("Sur le réseau (capture)", a.capture.read_bytes(), toutes)
-    sys.exit(1 if echecs else 0)
+    n, total = temoin()
+    print(f"Témoin : dans un fichier non chiffré, la même recherche retrouve {n} valeurs sur {total}.\n")
+    controles = verifier(a.donnees, a.coffre, a.lots, a.capture, a.mots)
+    for x in controles:
+        vus = x["lisibles"]
+        print(f"{'ÉCHEC' if vus else 'OK   '}  {x['titre']} : {len(vus)} sur {x['recherchees']}"
+              + (f" ({', '.join(vus[:3])}…)" if vus else ""))
+    sys.exit(any(x["lisibles"] for x in controles))
 
 
 if __name__ == "__main__":

@@ -6,3 +6,4 @@ __pycache__/
 *.pem
 donnees-soustraitant/
 capture*.pcap
+suivi*.jsonl

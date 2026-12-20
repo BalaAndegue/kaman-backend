@@ -18,6 +18,7 @@ Toutes les données, personnes et organisations de la démonstration sont fictiv
 | Chiffrement au repos | AES-256-GCM par champ, dans le navigateur ; clés dans un coffre séparé | `coffre.py` |
 | Chiffrement en transit | HTTPS, ou canal Kaman si le réseau est en HTTP | `canal.py`, `ca.py` |
 | Journalisation | Chaque décision, refus compris, scellée avec la précédente | `base.py` |
+| Transparence | Pour chaque information, qui l'a vue ; signalement d'un accès, avec réponse du superviseur | `app.py` |
 | Partage par l'usager | Champs, droit de correction et durée choisis ; retrait immédiat | `app.py` |
 | Sous-traitant | Effectifs anonymisés seulement | `anonymisation.py`, `soustraitant.py` |
 
@@ -90,13 +91,13 @@ Cinq onglets connectés d'avance : amina, joseph, claire, paul, sophie. Réseau 
 
 | Temps | Qui | Action | À faire remarquer |
 |---|---|---|---|
-| 0:00 | amina | Déposer avec le champ « religion », puis sans | Minimisation ; chiffrement avant l'envoi |
+| 0:00 | amina | Tableau de bord : qui a vu chaque donnée, signaler la tentative de Claire. Déposer avec le champ « religion », puis sans | Minimisation ; chiffrement avant l'envoi |
 | 0:50 | claire, paul | Claire : Attaques, dossier d'un collègue. Paul : « Traiter la demande » | Claire refusée ; Paul voit un pseudonyme, le motif et la commune |
 | 1:30 | paul, sophie | Demander le contact en citant le nom de l'usagère, puis valider | L'agent IA masque le nom ; deux personnes décident |
 | 2:20 | amina, joseph | Partager le téléphone avec joseph, qui le consulte ; retirer | L'usagère décide, pour un champ et une durée |
 | 3:10 | amina | « Qui a vu mes données ? », puis « Expliquer en clair » | Tout y est, refus compris |
 | 4:00 | sophie | Envoyer au sous-traitant ; demander un rapport à l'agent IA | Effectifs seulement ; catégorie rare retirée |
-| 5:00 | amina | Attaques : voler la base, falsifier le journal ; montrer la fenêtre de l'espion | Rien de lisible, même en HTTP |
+| 5:00 | second écran | Poste de contrôle : espion, voleur, preuves. Puis falsifier le journal dans « Attaques simulées » | Rien de lisible, même en HTTP |
 
 Avec un modèle local, une réponse de l'agent IA peut prendre plusieurs dizaines de secondes sur un portable :
 lancer le rapport de Sophie à l'avance.
@@ -106,7 +107,7 @@ lancer le rapport de Sophie à l'avance.
 SQLite, en deux fichiers : `donnees/donnees.db` (dossiers, valeurs chiffrées) et `~/.kaman-coffre/coffre.db` (clés, comptes,
 journal). Aucun serveur à installer. Pour un vrai service, PostgreSQL remplacerait SQLite : plusieurs machines, rôles SQL séparés.
 
-Avec `--demo`, elle contient 551 dossiers fictifs (401 en mairie, 150 à l'université) et environ 1 600 lignes de journal.
+Avec `--demo`, elle contient 553 dossiers fictifs (402 en mairie, 151 à l'université) et environ 1 600 lignes de journal.
 Les noms viennent de Wikidata (CC0) et les communes de Yaoundé sont pondérées par leur population au recensement de 2005
 (BUCREP). Les personnes sont composées au hasard : aucune liste nominative réelle n'est utilisée. La répartition des motifs
 et des filières est une hypothèse de l'équipe. Détail des sources : `kaman/jeu/sources.json`.
@@ -131,8 +132,8 @@ python3 -m outils.espion --ecoute 8081 --vers 8080 --mots Amina 699112233 demo-k
 python3 client.py --serveur http://localhost:8081       # dans kaman-frontend : le client passe par l'espion
 ```
 
-Il commence par un envoi témoin **non protégé**, qu'il lit entièrement, puis montre le trafic réel. `capture.pcap` s'ouvre
-dans Wireshark (clic droit, Suivre, Flux TCP). Pour capturer directement avec Wireshark ou tcpdump :
+Il commence par un envoi témoin **non protégé**, qu'il lit entièrement, puis montre le trafic réel. `capture.pcap` (trafic réel)
+et `capture-temoin.pcap` (témoin en clair) s'ouvrent dans Wireshark (clic droit, Suivre, Flux TCP). Pour capturer directement avec Wireshark ou tcpdump :
 
 ```bash
 sudo tcpdump -i lo -A 'tcp port 8080'
@@ -147,6 +148,20 @@ sous-traitant et la capture :
 ```bash
 python3 -m outils.preuves --capture capture.pcap --mots "Amina Exemple" 699112233
 ```
+
+## Le poste de contrôle, sur le second écran
+
+Tableau de bord Streamlit qui montre en direct la vue de l'extérieur : messages captés par l'espion, base volée, fichier du
+sous-traitant, contrôles automatiques. Il ne lit que des fichiers et n'a aucune clé.
+
+```bash
+pip install -r requirements-controle.txt
+python3 -m outils.espion --ecoute 8081 --vers 8080 --mots Amina 699112233 --suivi suivi-client.jsonl
+streamlit run outils/controle.py            # http://localhost:8501
+```
+
+L'interface des usagers n'est volontairement pas en Streamlit : Streamlit calcule côté serveur, donc les données déchiffrées
+y passeraient, et le chiffrement dans le navigateur n'aurait plus de sens.
 
 ## Le canal Kaman, quand le réseau est en HTTP
 
@@ -208,6 +223,7 @@ serveur.
 | 27 (1) | Constater qui a lu quoi, et quand | Journal scellé, consultable par l'usager |
 | 32 | Transfert à l'étranger soumis à autorisation | Modèle d'IA local |
 | 36 | Interconnexion encadrée | Pseudonymes distincts par service |
+| 39, 43 | Accès et copie des données | Tableau de bord, téléchargement au format JSON |
 | 37, 38 | Effacement | Destruction des valeurs et des clés |
 
 Les bases juridiques et durées choisies sont des hypothèses de démonstration, à valider par un juriste.

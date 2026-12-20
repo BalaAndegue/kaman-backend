@@ -241,3 +241,26 @@ def test_interface_servie_sans_le_reste(tmp_path):
     assert c.get("/").text == "accueil"
     assert c.get("/%2e%2e/secret.txt").status_code == 404
     assert c.get("/api/config").status_code == 200
+
+
+def test_signalement_et_reponse(client):
+    amina = client("amina")
+    i, _ = deposer(amina)
+    lire(client("claire"), i, "traiter_demande")
+    ligne = amina.get("/api/journal").json()["entrees"][0]
+    motif = amina.get("/api/config").json()["motifs_signalement"][0]
+    corps = {"journal_id": ligne["id"], "motif": motif}
+    assert client("joseph").post("/api/signalements", json=corps).status_code == 404
+    assert amina.post("/api/signalements", json={**corps, "motif": "texte libre"}).status_code == 422
+    assert amina.post("/api/signalements", json=corps).status_code == 201
+    assert amina.post("/api/signalements", json=corps).status_code == 409
+    assert client("esther").get("/api/signalements").json() == []
+    sophie = client("sophie")
+    s = sophie.get("/api/signalements").json()[0]
+    assert s["acteur"] == "Claire (agente)"
+    reponse = {"reponse": sophie.get("/api/config").json()["reponses_signalement"][1]}
+    for autre in ("esther", "claire", "amina"):
+        assert client(autre).post(f"/api/signalements/{s['id']}/reponse", json=reponse).status_code in (403, 404)
+    assert sophie.post(f"/api/signalements/{s['id']}/reponse", json=reponse).status_code == 200
+    assert amina.get("/api/signalements").json()[0]["reponse"] == reponse["reponse"]
+    assert amina.get("/api/journal").json()["integrite"]["integre"]

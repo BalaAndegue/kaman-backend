@@ -71,8 +71,28 @@ def _heure_ouvree(r, maintenant: int, jours_max: int) -> int:
             return int(time.mktime((*jour[:3], r.randrange(8, 16), r.randrange(60), r.randrange(60), 0, 0, -1)))
 
 
+def histoire_amina(c, comptes, deposer, evenements, maintenant):
+    """Le tableau de bord d'Amina a déjà une histoire : un contact justifié, une curiosité refusée, un partage."""
+    amina, joseph, paul, claire, sophie, daniel = (comptes[n] for n in ("amina", "joseph", "paul", "claire", "sophie", "daniel"))
+    cree = maintenant - 9 * JOUR
+    d = deposer(amina, "mairie", cree, "confirmé", paul, {
+        "nom": "Amina Exemple", "contact": "600 11 22 33", "commune": "Yaoundé III", "motif": "Acte de naissance"})
+    contact, f = ("nom", "contact"), "contacter_usager"
+    evenements += [
+        (cree + 1 * JOUR, paul, "demande d'accès exceptionnel", Decision(True, "Demande transmise au superviseur", contact), d, f),
+        (cree + 1 * JOUR + 600, sophie, "validation d'accès exceptionnel", Decision(
+            True, "Accès ouvert 300 s. Justification : Créneau à déplacer, prévenir [PERSONNE_1]", contact), d, f),
+        (cree + 1 * JOUR + 700, paul, "lecture", Decision(True, "Accès exceptionnel validé par une autre personne", contact), d, f),
+        (maintenant - 2 * JOUR, claire, "lecture", Decision(False, "Dossier non affecté à cet agent"), d, "traiter_demande"),
+        (maintenant - JOUR, amina, "partage", Decision(True, "Partage ouvert pour 7 jour(s) à joseph : lecture", ("motif",)), d, "")]
+    c.execute("INSERT INTO coffre.partages(dossier_id, proprietaire_id, beneficiaire_id, champs, modifier, expire_le) "
+              "VALUES(?,?,?,'motif',0,?)", (d["id"], amina["id"], joseph["id"], maintenant + 6 * JOUR))
+    deposer(amina, "universite", maintenant - 30 * JOUR, "inscrit", daniel, {
+        "nom": "Amina Exemple", "numero_etudiant": "ETU-26-9001", "filiere": "Génie informatique"})
+
+
 def garnir(app, maintenant: int, volume: bool = False):
-    """Crée les comptes et un dossier ancien ; avec volume, une base de 551 dossiers et leur historique."""
+    """Crée les comptes et un dossier ancien ; avec volume, une base de 553 dossiers et leur historique."""
     base, regles = app.state.base, app.state.regles
     with base.ouvrir() as c:
         if c.execute("SELECT 1 FROM coffre.comptes").fetchone():
@@ -104,6 +124,7 @@ def garnir(app, maintenant: int, volume: bool = False):
                 evenements.append((lu, agent, "lecture", Decision(True, "Agent affecté, finalité conforme",
                                                                   tuple(f["champs"])), dossier, "traiter_demande"))
                 evenements.append((lu + 30, agent, "changement de statut", Decision(True, f"Statut : {statut}"), dossier, ""))
+            return dossier
 
         deposer(comptes["joseph"], "mairie", maintenant - 120 * JOUR, "clôturé", comptes["paul"],
                 {"nom": "Joseph Exemple", "contact": "600 00 00 00", "commune": "Yaoundé I", "motif": "Acte de mariage"})
@@ -119,6 +140,7 @@ def garnir(app, maintenant: int, volume: bool = False):
                     statuts[1:], (1, 4) if p["service"] == "mairie" else (9, 1))[0]
                 agent = comptes[("paul", "claire")[n % 2]] if p["service"] == "mairie" else comptes["daniel"]
                 deposer(usager, p["service"], cree, statut, agent, p["valeurs"])
+            histoire_amina(c, comptes, deposer, evenements, maintenant)
         evenements.sort(key=lambda e: e[0])
         for date, acteur, action, decision, dossier, finalite in evenements:
             base.journaliser(c, date, acteur, action, decision, dossier, finalite, regles[dossier["service"]]["version"])

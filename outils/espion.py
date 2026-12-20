@@ -34,9 +34,10 @@ class Pcap:
 
 
 class Espion:
-    def __init__(self, ecoute, vers, mots, pcap):
-        self.ecoute, self.vers, self.mots, self.pcap = ecoute, vers, mots, pcap
+    def __init__(self, ecoute, vers, mots, pcap, pcap_temoin=None, suivi=None, liaison=""):
+        self.ecoute, self.vers, self.mots, self.pcap, self.pcap_temoin = ecoute, vers, mots, pcap, pcap_temoin
         self.trouves, self.octets, self.messages = Counter(), 0, 0
+        self.suivi, self.liaison, self.est_temoin = suivi, liaison, False
 
     def montrer(self, sens, donnees):
         texte = donnees.decode("utf-8", "replace")
@@ -47,6 +48,11 @@ class Espion:
         premiere, _, reste = texte.partition("\r\n")
         corps = reste.partition("\r\n\r\n")[2].strip() or ("" if "\r\n" in texte else texte)
         print(f"{GRIS}{time.strftime('%H:%M:%S')} {sens}{FIN} {premiere[:90] if reste else ''}")
+        if self.suivi:  # lu par le poste de contrôle
+            self.suivi.write(json.dumps({"t": time.time(), "liaison": self.liaison, "sens": sens, "octets": len(donnees),
+                                         "entete": premiere[:90] if reste else "", "corps": corps[:600], "lisible": vus,
+                                         "temoin": self.est_temoin}, ensure_ascii=False) + "\n")
+            self.suivi.flush()
         if corps:
             print(f"   {corps[:230]}{'…' if len(corps) > 230 else ''}")
         print(f"   {ROUGE}LISIBLE : {', '.join(vus)}{FIN}" if vus else f"   {VERT}aucun mot recherché{FIN}", flush=True)
@@ -59,16 +65,18 @@ class Espion:
             return ecrivain.close()
         port = ecrivain.get_extra_info("peername")[1]
         seq = {"→": 1, "←": 1}
-        self.pcap.paquet(port, self.ecoute, 0, 0, 0x02)
-        self.pcap.paquet(self.ecoute, port, 0, 1, 0x12)
-        self.pcap.paquet(port, self.ecoute, 1, 1, 0x10)
+        # le témoin en clair a son propre fichier : la capture réelle ne doit contenir que le trafic réel
+        pcap = self.pcap_temoin if self.est_temoin else self.pcap
+        pcap.paquet(port, self.ecoute, 0, 0, 0x02)
+        pcap.paquet(self.ecoute, port, 0, 1, 0x12)
+        pcap.paquet(port, self.ecoute, 1, 1, 0x10)
 
         async def passer(source, cible, sens):
             a, b = (port, self.ecoute) if sens == "→" else (self.ecoute, port)
             retour = "←" if sens == "→" else "→"
             try:
                 while donnees := await source.read(32768):
-                    self.pcap.paquet(a, b, seq[sens], seq[retour], 0x18, donnees)
+                    pcap.paquet(a, b, seq[sens], seq[retour], 0x18, donnees)
                     seq[sens] += len(donnees)
                     self.montrer(sens, donnees)
                     cible.write(donnees)
@@ -81,15 +89,17 @@ class Espion:
     async def temoin(self):
         """Ce que donnerait le même formulaire sans protection. Le serveur refuse d'ailleurs cet envoi."""
         print("\n=== TÉMOIN : le même type d'envoi SANS protection ===")
-        mots = dict(enumerate(self.mots))
-        corps = json.dumps({"identifiant": "amina", "valeurs": list(mots.values())}, ensure_ascii=False).encode()
+        self.est_temoin = True
+        corps = json.dumps({"identifiant": "amina", "valeurs": self.mots}, ensure_ascii=False).encode()
         l, e = await asyncio.open_connection("127.0.0.1", self.ecoute)
         e.write(b"POST /api/connexion HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\n"
                 b"Content-Length: " + str(len(corps)).encode() + b"\r\n\r\n" + corps)
         await e.drain()
         await l.read()
         e.close()
-        await asyncio.sleep(0)
+        while self.messages < 2:  # l'aller et le retour sont passés
+            await asyncio.sleep(0)
+        self.est_temoin = False
         print("=== FIN DU TÉMOIN. Tout ce qui suit est le trafic réel de l'application ===\n", flush=True)
         self.trouves, self.octets, self.messages = Counter(), 0, 0
 
@@ -108,8 +118,12 @@ def main():
     p.add_argument("--mots", nargs="+", default=["Amina", "699112233", "demo-kaman-2026", "Acte de"])
     p.add_argument("--pcap", default="capture.pcap")
     p.add_argument("--sans-temoin", action="store_true")
+    p.add_argument("--suivi", help="fichier d'événements pour le poste de contrôle (outils/controle.py)")
+    p.add_argument("--liaison", default="client ↔ serveur")
     a = p.parse_args()
-    espion = Espion(a.ecoute, a.vers, a.mots, Pcap(a.pcap))
+    espion = Espion(a.ecoute, a.vers, a.mots, Pcap(a.pcap),
+                    None if a.sans_temoin else Pcap(a.pcap.removesuffix(".pcap") + "-temoin.pcap"),
+                    open(a.suivi, "w", encoding="utf-8") if a.suivi else None, a.liaison)
     print(f"Espion : {a.ecoute} vers {a.vers}. Mots recherchés : {', '.join(a.mots)}. Ctrl+C pour le bilan.", flush=True)
     try:
         asyncio.run(espion.lancer(not a.sans_temoin))

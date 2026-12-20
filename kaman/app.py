@@ -90,6 +90,21 @@ class Partage(Strict):
     jours: int
 
 
+# Listes fermées : contester un accès ne doit pas créer de nouvelles données personnelles.
+MOTIFS_SIGNALEMENT = ["Je ne connais pas cette personne", "Je n'ai rien demandé à cette date", "Cet accès me paraît injustifié"]
+REPONSES_SIGNALEMENT = ["Accès légitime, lié à la demande", "Accès injustifié, agent rappelé à l'ordre",
+                        "Transmis à l'Autorité de protection des données"]
+
+
+class Signalement(Strict):
+    journal_id: int
+    motif: str = Field(max_length=80)
+
+
+class Reponse(Strict):
+    reponse: str = Field(max_length=80)
+
+
 class Texte(Strict):
     texte: str = Field(min_length=3, max_length=2000)
 
@@ -209,7 +224,7 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
         c.execute("INSERT OR REPLACE INTO coffre.cles VALUES(?,?,?)", (dossier_id, champ, v.cle))
 
     def detruire(c, dossier_id):
-        for table in ("valeurs", "coffre.cles", "coffre.exceptions", "coffre.partages"):
+        for table in ("valeurs", "coffre.cles", "coffre.exceptions", "coffre.partages", "coffre.signalements"):
             c.execute(f"DELETE FROM {table} WHERE dossier_id = ?", (dossier_id,))
         c.execute("DELETE FROM dossiers WHERE id = ?", (dossier_id,))
 
@@ -251,7 +266,8 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
     @app.get("/api/config")
     def config():
         return {"demo": demo, "cle_coffre": cles.publique, "regles": regles,
-                "duree_exception": duree_exception,
+                "duree_exception": duree_exception, "motifs_signalement": MOTIFS_SIGNALEMENT,
+                "reponses_signalement": REPONSES_SIGNALEMENT,
                 "mot_de_passe_demo": MOT_DE_PASSE if demo else None,
                 "comptes_demo": [{"identifiant": i, "role": r} for i, r, _, _ in COMPTES] if demo else [],
                 "ia": modele.disponible(), "soustraitant": soustraitant.protection if soustraitant else None}
@@ -442,6 +458,49 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
             trancher(c, a, "fin de partage", moteur.Decision(True, f"Accès retiré à {l['identifiant']}"),
                      trouver(c, l["dossier_id"]))
             c.execute("DELETE FROM coffre.partages WHERE id = ?", (partage_id,))
+        return {"ok": True}
+
+    # --- Signalements : l'usager conteste un accès, le superviseur doit répondre ---
+
+    @app.get("/api/signalements")
+    def lister_signalements(request: Request):
+        with base.ouvrir() as c:
+            a = acteur(c, request, "usager", "superviseur")
+            lignes = [dict(l) for l in c.execute("""SELECT s.*, j.acteur, j.date, j.action, j.decision, j.pseudonyme
+                FROM coffre.signalements s JOIN coffre.journal j ON j.id = s.journal_id ORDER BY s.id DESC""")]
+        p = set(pseudonymes(a)) if a["role"] == "usager" else ()
+        return [l for l in lignes if (l["pseudonyme"] in p if a["role"] == "usager" else l["service"] == a["service"])]
+
+    @app.post("/api/signalements", status_code=201)
+    def signaler(corps: Signalement, request: Request):
+        with base.ouvrir() as c:
+            a = acteur(c, request, "usager")
+            l = c.execute("SELECT * FROM coffre.journal WHERE id = ?", (corps.journal_id,)).fetchone()
+            if l is None or l["dossier_id"] is None or l["pseudonyme"] not in pseudonymes(a):
+                raise Refus(404, "Ligne de journal introuvable")
+            if l["role"] == "usager" or corps.motif not in MOTIFS_SIGNALEMENT:
+                raise Refus(422, "Signalement non recevable")
+            dossier = trouver(c, l["dossier_id"])
+            if c.execute("SELECT 1 FROM coffre.signalements WHERE journal_id = ?", (l["id"],)).fetchone():
+                raise Refus(409, "Accès déjà signalé")
+            trancher(c, a, "signalement", moteur.Decision(True, f"Ligne {l['id']} contestée : {corps.motif}"), dossier)
+            c.execute("INSERT INTO coffre.signalements(journal_id, dossier_id, service, motif, cree_le) VALUES(?,?,?,?,?)",
+                      (l["id"], dossier["id"], dossier["service"], corps.motif, maintenant()))
+        return {"ok": True}
+
+    @app.post("/api/signalements/{signalement_id}/reponse")
+    def repondre(signalement_id: int, corps: Reponse, request: Request):
+        with base.ouvrir() as c:
+            a = acteur(c, request, "superviseur")
+            s = c.execute("SELECT * FROM coffre.signalements WHERE id = ? AND service = ?",
+                          (signalement_id, a["service"])).fetchone()
+            if s is None:
+                raise Refus(404, "Signalement introuvable")
+            if s["reponse"] or corps.reponse not in REPONSES_SIGNALEMENT:
+                raise Refus(409, "Réponse déjà donnée ou non prévue")
+            trancher(c, a, "réponse à un signalement", moteur.Decision(True, corps.reponse), trouver(c, s["dossier_id"]))
+            c.execute("UPDATE coffre.signalements SET reponse = ?, repondu_le = ? WHERE id = ?",
+                      (corps.reponse, maintenant(), signalement_id))
         return {"ok": True}
 
     # --- Sous-traitant : uniquement des effectifs anonymisés ---
