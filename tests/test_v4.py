@@ -342,3 +342,12 @@ def test_le_personnel_ne_voit_pas_qui_est_derriere_un_pseudonyme(client):
     assert not any(l["action"] == "lecture" and l["role"] == "usager" for l in client("esther").get("/api/journal").json()["entrees"])
     # L'usager, lui, se reconnaît.
     assert any(l["vous"] for l in amina.get("/api/journal").json()["entrees"])
+
+
+def test_attaques_simulees_reservees_aux_personnes_connectees(appli, client):
+    anonyme = TestClient(appli, base_url="https://localhost")
+    for chemin in ("/api/demo/vol-base", "/api/demo/falsifier-journal"):
+        assert anonyme.post(chemin, json={}).status_code == 401
+    assert anonyme.get("/api/demo/soustraitant").status_code == 401
+    r = client("paul").post("/api/demo/falsifier-journal").json()
+    assert r["original"]["acteur"] != "amina"

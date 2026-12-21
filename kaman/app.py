@@ -1005,9 +1005,10 @@ def creer_app(config: Config) -> FastAPI:
 
     if demo:
         @app.post("/api/demo/vol-base")
-        def voler(corps: Recherche):
+        def voler(corps: Recherche, request: Request):
             """Ce qu'obtient un voleur de la base : toutes les tables copiées telles quelles, puis fouillées."""
             with base.ouvrir() as c:
+                acteur(c, request)
                 copie = {t: c.execute(f"SELECT * FROM {t}").fetchall() for t in TABLES_VOLEES}
                 echantillon = c.execute("""SELECT d.pseudonyme, v.champ, v.chiffre FROM donnees.valeurs v
                     JOIN donnees.dossiers d ON d.id = v.dossier_id ORDER BY d.cree_le DESC LIMIT 6""").fetchall()
@@ -1028,21 +1029,24 @@ def creer_app(config: Config) -> FastAPI:
             return l
 
         @app.post("/api/demo/falsifier-journal")
-        def falsifier():
+        def falsifier(request: Request):
             """Un administrateur malveillant maquille un refus, sur une copie en mémoire."""
             with base.ouvrir() as c:
+                acteur(c, request)
                 lignes, tete = base.lire_journal(c)
             avant = cles.verifier_journal(lignes, tete)
             cible = next((l for l in reversed(lignes) if l["decision"] == "refusé"), lignes[-1] if lignes else None)
             if cible is None:
                 raise Refus(409, "Le journal est vide : déposez d'abord une demande")
-            original = {k: cible[k] for k in ("id", "acteur", "decision", "action", "date")}
+            original = {k: masquer_usagers([cible])[0][k] for k in ("id", "acteur", "decision", "action", "date")}
             cible["acteur"], cible["decision"] = "Personne", "autorisé"
             return {"avant": avant, "original": original, "apres": cles.verifier_journal(lignes, tete)}
 
         @app.get("/api/demo/soustraitant")
-        def chez_le_soustraitant():
+        def chez_le_soustraitant(request: Request):
             """Ce que le sous-traitant a reçu et conservé : tout ce qu'il saura jamais."""
+            with base.ouvrir() as c:
+                acteur(c, request)
             stock = config.lots_soustraitant
             return {"lots": stock.derniers(5) if stock else [], "protection": soustraitant.protection if soustraitant else None}
 
