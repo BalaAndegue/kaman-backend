@@ -7,3 +7,5 @@ __pycache__/
 donnees-soustraitant/
 capture*.pcap
 suivi*.jsonl
+.env*
+!.env.exemple

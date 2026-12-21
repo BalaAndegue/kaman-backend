@@ -13,7 +13,7 @@ import html
 import json
 import math
 import os
-import sqlite3
+import psycopg
 import sys
 import time
 from pathlib import Path
@@ -23,11 +23,10 @@ import pandas as pd
 import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from outils.preuves import temoin, verifier  # noqa: E402
+from outils.preuves import copie, temoin, verifier  # noqa: E402
 
 p = argparse.ArgumentParser()
-p.add_argument("--donnees", type=Path, default=Path("donnees/donnees.db"))
-p.add_argument("--coffre", type=Path, default=Path(os.environ.get("KAMAN_COFFRE", Path.home() / ".kaman-coffre")) / "coffre.db")
+p.add_argument("--base", default=os.environ.get("DATABASE_URL", "postgresql://kaman:kaman-local@127.0.0.1:5433/kaman_local"))
 p.add_argument("--lots", type=Path, default=Path("donnees-soustraitant/lots.jsonl"))
 p.add_argument("--suivi", type=Path, nargs="*", default=[Path("suivi-client.jsonl"), Path("suivi-serveurs.jsonl")])
 p.add_argument("--capture", type=Path, default=Path("capture.pcap"))
@@ -140,16 +139,17 @@ with reseau:
 with voleur:
     @st.fragment(run_every=5)
     def vue_voleur():
-        if not A.donnees.is_file():
-            st.info(f"Base absente : {A.donnees}")
+        try:
+            octets = copie(A.base, "donnees") + copie(A.base, "coffre")
+            with psycopg.connect(A.base, prepare_threshold=None) as c:
+                n = c.execute("SELECT COUNT(*) FROM donnees.dossiers").fetchone()[0]
+                lignes = c.execute("""SELECT d.pseudonyme, d.service, v.champ, v.chiffre FROM donnees.valeurs v
+                                      JOIN donnees.dossiers d ON d.id = v.dossier_id
+                                      ORDER BY d.cree_le DESC, v.champ LIMIT 10""").fetchall()
+                tout = b"".join(base64.b64decode(l[0]) for l in c.execute("SELECT chiffre FROM donnees.valeurs"))
+        except psycopg.OperationalError:
+            st.info(f"Base injoignable : {A.base}")
             return
-        octets = A.donnees.read_bytes()
-        c = sqlite3.connect(f"file:{A.donnees}?mode=ro", uri=True, timeout=5)
-        n = c.execute("SELECT COUNT(*) FROM dossiers").fetchone()[0]
-        lignes = c.execute("""SELECT d.pseudonyme, d.service, v.champ, v.chiffre FROM valeurs v JOIN dossiers d ON d.id = v.dossier_id
-                              ORDER BY d.cree_le DESC, v.champ LIMIT 10""").fetchall()
-        tout = b"".join(base64.b64decode(l[0]) for l in c.execute("SELECT chiffre FROM valeurs"))
-        c.close()
         st.markdown(f'<div class="gros">{n} dossiers volés, aucun ouvert</div>', unsafe_allow_html=True)
         mot = st.text_input("Chercher une valeur dans le fichier volé", placeholder="Amina Exemple")
         if mot.strip():
@@ -199,7 +199,7 @@ with preuves:
     if st.button("Lancer les contrôles", type="primary"):
         n, total = temoin()
         st.markdown(f"**Témoin.** Dans un fichier non chiffré, la même recherche retrouve {n} valeurs sur {total} : la méthode fonctionne.")
-        r = verifier(A.donnees, A.coffre, A.lots, A.capture, [m.strip() for m in mots.split(",") if m.strip()])
+        r = verifier(A.base, A.lots, A.capture, [m.strip() for m in mots.split(",") if m.strip()])
         st.markdown("".join(
             f'<div class="ligne {"lu" if x["lisibles"] else ""}"><span class="verdict">'
             f'{"ÉCHEC" if x["lisibles"] else "OK"}</span><b>{html.escape(x["titre"])}</b>'

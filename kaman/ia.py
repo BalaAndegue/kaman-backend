@@ -38,7 +38,16 @@ class Modele:
         self.url, self.nom, self.delai = url.rstrip("/"), nom, delai
         self._etat = (0.0, False)
 
+    @classmethod
+    def absent(cls) -> "Modele":
+        """Hébergement sans modèle local : l'assistant répond avec ses seules règles, rien ne sort du serveur."""
+        m = cls.__new__(cls)
+        m.url, m.nom, m.delai, m._etat = "", "aucun", 0, (float("inf"), False)
+        return m
+
     def disponible(self) -> bool:
+        if not self.url:
+            return False
         t, ok = self._etat
         if time.monotonic() - t > 15 or not t:
             try:

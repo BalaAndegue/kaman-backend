@@ -27,6 +27,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, padding
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
+from . import enveloppe
 from .ca import CertificatRefuse, Identite, nom_commun, verifier_certificat
 from .coffre import b64
 
@@ -224,31 +225,69 @@ async def _repondre(send, statut, contenu):
 
 
 class ClientServeur:
-    """Appels d'un serveur à un autre : TLS mutuel si l'adresse est en https, canal Kaman si elle est en http."""
+    """Appels d'un serveur à un autre, selon l'adresse et l'hébergement :
+    - https : TLS mutuel (chaque serveur présente son certificat) ;
+    - http : canal Kaman ;
+    - mode enveloppe (hébergeur qui termine TLS, comme Vercel) : HTTPS + message signé et chiffré de bout en bout.
+    """
 
-    def __init__(self, url: str, identite: Identite, nom_attendu: str, poster=None):
+    def __init__(self, url: str, identite: Identite, nom_attendu: str, poster=None, mode: str | None = None):
         self.url, self.identite, self.attendu = url.rstrip("/"), identite, nom_attendu
-        self.tls = urlsplit(self.url).scheme == "https"
+        https = urlsplit(self.url).scheme == "https"
+        self.mode = mode or ("tls" if https else "canal")
+        if self.mode not in ("tls", "canal", "enveloppe"):
+            raise ValueError("mode inconnu")
+        self.tls = self.mode == "tls"
         self.trames = []  # dernier échange tel qu'il circule, pour la démonstration
-        self._verrou, self._canal = threading.Lock(), None
+        self._verrou, self._canal, self._cert = threading.Lock(), None, None
         self._poster = poster or self._http
-        if self.tls:
+        self._contexte = None
+        if self.mode == "tls":
             self._contexte = ssl.create_default_context(cafile=str(identite.chemin_racine))
             self._contexte.load_cert_chain(identite.chemin_cert, identite.chemin_cle)
+        elif https:
+            self._contexte = ssl.create_default_context()  # certificat public de l'hébergeur
 
     @property
     def protection(self) -> str:
-        return "HTTPS (TLS mutuel)" if self.tls else "HTTP + canal Kaman (certificats, ECDH, AES-256-GCM)"
+        return {"tls": "HTTPS (TLS mutuel)",
+                "canal": "HTTP + canal Kaman (certificats, ECDH, AES-256-GCM)",
+                "enveloppe": "HTTPS + enveloppe Kaman (signée RSA-PSS, chiffrée AES-256-GCM pour le seul destinataire)"
+                }[self.mode]
 
-    def _http(self, chemin: str, corps: dict):
-        requete = urllib.request.Request(self.url + chemin, json.dumps(corps).encode(),
-                                         {"Content-Type": "application/json"}, method="POST")
+    def _http(self, chemin: str, corps: dict | None):
+        requete = urllib.request.Request(self.url + chemin, None if corps is None else json.dumps(corps).encode(),
+                                         {"Content-Type": "application/json"}, method="GET" if corps is None else "POST")
         try:
-            with urllib.request.urlopen(requete, timeout=10,
-                                        context=self._contexte if self.tls else None) as r:
+            with urllib.request.urlopen(requete, timeout=10, context=self._contexte) as r:
                 return r.status, json.loads(r.read(TAILLE_MAX))
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read(TAILLE_MAX) or b"{}")
+
+    def _destinataire(self) -> x509.Certificate:
+        """Certificat du destinataire, demandé une fois puis vérifié avec la racine de la CA."""
+        if self._cert is None or self._cert.not_valid_after_utc.timestamp() < time.time():
+            statut, r = self._poster("/identite", None)
+            if statut != 200:
+                raise CanalRefuse("identité du destinataire indisponible")
+            cert = x509.load_der_x509_certificate(base64.b64decode(r["cert"]))
+            verifier_certificat(cert, self.identite.racine, self.attendu)
+            self._cert = cert
+        return self._cert
+
+    def _envoyer_enveloppe(self, chemin: str, corps: dict):
+        message, cle = enveloppe.sceller(self.identite, self._destinataire(), {"chemin": chemin, "corps": corps})
+        statut, r = self._poster("/enveloppe", message)
+        if statut != 200:
+            raise CanalRefuse(r.get("erreur", "enveloppe refusée"))
+        try:
+            reponse, _, entete = enveloppe.ouvrir(self.identite, r, self.attendu, cle=cle, sens="reponse")
+        except enveloppe.EnveloppeRefusee as e:
+            raise CanalRefuse(f"réponse refusée : {e}") from None
+        if entete["id"] != message["entete"]["id"]:
+            raise CanalRefuse("réponse à un autre message")
+        self.trames = [message, r]
+        return reponse["statut"], reponse["corps"]
 
     def _ouvrir(self):
         cle = ec.generate_private_key(ec.SECP256R1())
@@ -267,8 +306,11 @@ class ClientServeur:
         self._canal = [reponse["canal"], montant, descendant, 0]
 
     def post(self, chemin: str, corps: dict):
-        if self.tls:
+        if self.mode == "tls":
             return self._poster(chemin, corps)
+        if self.mode == "enveloppe":
+            with self._verrou:
+                return self._envoyer_enveloppe(chemin, corps)
         with self._verrou:
             for essai in (1, 2):
                 if self._canal is None:

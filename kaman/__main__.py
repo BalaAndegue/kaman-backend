@@ -1,5 +1,6 @@
 """Lancement : python3 -m kaman --demo            (HTTPS, interface comprise)
             python3 -m kaman --demo --http     (HTTP : seul le canal Kaman est accepté)
+La base est PostgreSQL : --base postgresql://... ou la variable DATABASE_URL.
 """
 import argparse
 import os
@@ -8,19 +9,20 @@ from pathlib import Path
 
 import uvicorn
 
-from .app import creer_app
+from .app import Config, creer_app
 from .ca import Autorite
 from .canal import CanalServeur, ClientServeur
 from .demo import MOT_DE_PASSE, garnir
+from .coffre import Coffre
 from .ia import Modele
 from .soustraitant import NOM as NOM_SOUSTRAITANT
 from .soustraitant import NOM_SERVEUR
 
 
 def trouver_interface():
-    """Cherche le dossier public/ du frontend, cloné à côté de ce dépôt."""
+    """Cherche l'interface construite (dist/) du frontend, cloné à côté de ce dépôt."""
     parent = Path(__file__).resolve().parents[2]
-    return next((d for n in ("frontend", "kaman-frontend") if (d := parent / n / "public").is_dir()), None)
+    return next((d for n in ("frontend", "kaman-frontend") if (d := parent / n / "dist").is_dir()), None)
 
 
 def main():
@@ -35,19 +37,17 @@ def main():
     p.add_argument("--sous-traitant", metavar="URL", help="ex. http://localhost:8600 ou https://localhost:8600")
     p.add_argument("--ia", default="http://localhost:8090", metavar="URL", help="modèle local (Ollama : http://localhost:11434)")
     p.add_argument("--ia-modele", default="local", help="nom du modèle, requis par Ollama")
-    p.add_argument("--donnees", type=Path, default=Path("donnees"))
+    p.add_argument("--base", default=os.environ.get("DATABASE_URL", "postgresql://kaman:kaman-local@127.0.0.1:5433/kaman"),
+                   help="adresse PostgreSQL (par défaut : DATABASE_URL, sinon le conteneur local)")
     p.add_argument("--coffre", type=Path, default=Path(os.environ.get("KAMAN_COFFRE", Path.home() / ".kaman-coffre")))
     p.add_argument("--ca", type=Path, default=Path.home() / ".kaman-ca")
-    p.add_argument("--interface", type=Path, default=trouver_interface(), help="dossier public/ du frontend")
+    p.add_argument("--interface", type=Path, default=trouver_interface(), help="dossier dist/ du frontend")
     a = p.parse_args()
     port = a.port or (8080 if a.http else 8443)
     if a.interface and not (a.interface / "index.html").is_file():
         p.error(f"pas d'index.html dans {a.interface}")
-    if a.reinitialiser:
-        if not a.demo:
-            p.error("--reinitialiser n'est permis qu'avec --demo")
-        for f in (a.donnees / "donnees.db", a.coffre / "coffre.db"):
-            f.unlink(missing_ok=True)
+    if a.reinitialiser and not a.demo:
+        p.error("--reinitialiser n'est permis qu'avec --demo")
     try:
         modele = Modele(a.ia, a.ia_modele)
     except ValueError as e:
@@ -55,10 +55,14 @@ def main():
     hotes = sorted({"localhost", "127.0.0.1", *a.nom_hote} | ({a.hote} - {"0.0.0.0"}))
     identite = Autorite(a.ca).identite(a.coffre, NOM_SERVEUR, hotes)
     soustraitant = ClientServeur(a.sous_traitant, identite, NOM_SOUSTRAITANT) if a.sous_traitant else None
-    app = creer_app(a.donnees, a.coffre, a.demo, a.duree_exception, None if a.http else a.interface, modele, soustraitant)
+    app = creer_app(Config(base=a.base, coffre=Coffre.depuis_dossier(a.coffre), demo=a.demo,
+                           duree_exception=a.duree_exception, interface=None if a.http else a.interface,
+                           modele=modele, soustraitant=soustraitant))
     if a.demo:
+        if a.reinitialiser:
+            app.state.base.vider()
         garnir(app, int(time.time()), volume=True)
-        print(f"Comptes : amina, joseph, paul, claire, sophie, daniel, esther / mot de passe : {MOT_DE_PASSE}")
+        print(f"Comptes : amina, joseph, paul, claire, sophie, daniel, esther, ines / mot de passe : {MOT_DE_PASSE}")
     print("Agent IA : " + ("modèle local" if modele.disponible() else "règles seules (modèle local absent)"))
     if soustraitant:
         print(f"Sous-traitant : {soustraitant.protection}")

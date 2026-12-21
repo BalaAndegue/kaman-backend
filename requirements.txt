@@ -1,6 +1,5 @@
 fastapi>=0.115,<1
 uvicorn>=0.27,<1
 cryptography>=43
-# tests
-pytest>=8
-httpx>=0.27
+psycopg[binary]>=3.2,<4
+psycopg-pool>=3.2,<4

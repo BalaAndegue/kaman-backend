@@ -23,6 +23,10 @@ def _maintenant():
     return datetime.datetime.now(datetime.timezone.utc)
 
 
+def pem_prive(cle) -> bytes:
+    return _pem(cle)
+
+
 def _pem(cle):
     return cle.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                              serialization.NoEncryption())
@@ -68,13 +72,21 @@ class Identite:
     cle: rsa.RSAPrivateKey
     cert: x509.Certificate
     racine: x509.Certificate
-    chemin_cle: Path
-    chemin_cert: Path
-    chemin_racine: Path
+    chemin_cle: Path | None = None
+    chemin_cert: Path | None = None
+    chemin_racine: Path | None = None
 
     @property
     def der(self) -> bytes:
         return self.cert.public_bytes(serialization.Encoding.DER)
+
+    @classmethod
+    def depuis_textes(cls, cle_pem: bytes, cert_pem: bytes, racine_pem: bytes) -> "Identite":
+        """Hébergement : clé, certificat et racine fournis par des variables secrètes."""
+        cert = x509.load_pem_x509_certificate(cert_pem)
+        racine = x509.load_pem_x509_certificate(racine_pem)
+        verifier_certificat(cert, racine)
+        return cls(nom_commun(cert), serialization.load_pem_private_key(cle_pem, None), cert, racine)
 
 
 class Autorite:

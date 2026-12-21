@@ -1,124 +1,135 @@
 # Kaman, backend : mes données restent les miennes
 
-Prototype de l'équipe Kaman pour le hackathon « Privacy et Sécurité » (défi 1).
-Un usager confie ses données à un service public ; elles sont chiffrées dans son navigateur, chaque agent
-ne voit que ce que sa tâche exige, et l'usager lit lui-même le journal des accès.
+Prototype de l'équipe Kaman pour le hackathon « Privacy et Sécurité » (défi 1, Institut Universitaire Saint Jean, 23 décembre 2026).
+Un usager confie ses données à un service public ; elles sont chiffrées dans son navigateur, chaque agent ne voit que ce que
+sa tâche exige, la personne décide elle-même de certains accès, et elle lit le journal de tout ce qui a touché ses données.
 
-Ce dépôt contient le backend (Python, FastAPI, SQLite), le serveur du sous-traitant et l'agent IA.
-L'interface et l'application cliente sont dans [kaman-frontend](https://github.com/BalaAndegue/kaman-frontend).
+Ce dépôt contient l'API (Python, FastAPI, PostgreSQL), le coffre, le moteur de règles, le serveur du sous-traitant et l'agent IA.
+L'interface (React) est dans [kaman-frontend](https://github.com/BalaAndegue/kaman-frontend).
 Toutes les données, personnes et organisations de la démonstration sont fictives.
 
 ## Les contraintes et leur réponse
 
 | Contrainte | Réponse | Code |
 |---|---|---|
-| Minimisation | Un champ absent de la règle du service est refusé | `moteur.py`, `regles/` |
-| Pseudonymisation | Pseudonyme différent par service ; textes libres masqués par l'agent IA | `coffre.py`, `ia.py` |
+| Minimisation | Un champ absent de la règle du service est refusé ; chaque finalité n'ouvre que ses champs | `moteur.py`, `regles/` |
+| Pseudonymisation | Pseudonyme différent par service ; le personnel ne voit jamais l'identifiant d'un usager ; textes libres masqués par l'agent IA | `coffre.py`, `app.py`, `ia.py` |
 | Contrôle d'accès | Rôle, dossier affecté, finalité, consentement, durée ; refus par défaut | `moteur.py` |
-| Chiffrement au repos | AES-256-GCM par champ, dans le navigateur ; clés dans un coffre séparé | `coffre.py` |
-| Chiffrement en transit | HTTPS, ou canal Kaman si le réseau est en HTTP | `canal.py`, `ca.py` |
-| Journalisation | Chaque décision, refus compris, scellée avec la précédente | `base.py` |
-| Transparence | Pour chaque information, qui l'a vue ; signalement d'un accès, avec réponse du superviseur | `app.py` |
-| Partage par l'usager | Champs, droit de correction et durée choisis ; retrait immédiat | `app.py` |
-| Sous-traitant | Effectifs anonymisés seulement | `anonymisation.py`, `soustraitant.py` |
+| Décision de la personne | Certains accès exceptionnels sont accordés par la personne concernée, pour 5, 15 ou 60 minutes, et révocables | `moteur.py`, `app.py` |
+| Chiffrement au repos | AES-256-GCM par champ, dans le navigateur ; clé du coffre hors de la base | `coffre.py` |
+| Chiffrement en transit | HTTPS ; canal Kaman si le réseau est en HTTP ; enveloppe signée et chiffrée de serveur à serveur | `canal.py`, `enveloppe.py`, `ca.py` |
+| Journalisation | Chaque décision, refus compris, scellée avec la précédente (HMAC) avant toute remise de clé | `base.py` |
+| Transparence | « Vu par » sous chaque information, signalement d'un accès, réponse obligatoire du superviseur | `app.py` |
+| Comptes | Administrateur sécurité : suspension, mot de passe temporaire de 24 h, blocage après cinq échecs | `app.py` |
+| Sous-traitant | Effectifs anonymisés seulement (au moins 5 personnes, arrondis) | `anonymisation.py`, `soustraitant.py` |
 
 ## Installer
 
-Python 3.11 ou plus récent. Cloner les deux dépôts côte à côte :
+Python 3.12 et PostgreSQL 15 ou plus récent. Cloner les deux dépôts côte à côte :
 
 ```bash
 git clone https://github.com/BalaAndegue/kaman-backend.git
 git clone https://github.com/BalaAndegue/kaman-frontend.git
 cd kaman-backend
 python3 -m venv .venv && . .venv/bin/activate     # Windows : .venv\Scripts\activate
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
+docker run -d --name kaman-pg -e POSTGRES_USER=kaman -e POSTGRES_PASSWORD=kaman-local -e POSTGRES_DB=kaman \
+  -p 127.0.0.1:5433:5432 postgres:16-alpine            # ou une base existante : --base / DATABASE_URL
 ```
 
 ## Lancer
 
-### Réseau HTTP, avec le canal Kaman (démonstration principale)
-
-Trois terminaux :
+### Développement (configuration identique à l'hébergement)
 
 ```bash
-python3 -m kaman.soustraitant                                   # dans kaman-backend
-python3 -m kaman --demo --reinitialiser --http --sous-traitant http://localhost:8600 --duree-exception 60
-python3 client.py --serveur http://localhost:8080               # dans kaman-frontend
+python -m kaman.dev                 # API sur http://127.0.0.1:8000, jeu de démonstration, sous-traitant à côté
+cd ../kaman-frontend && npm install && npm run dev      # interface sur http://localhost:5173
 ```
 
-Ouvrir http://localhost:5173. Chaque onglet a son propre canal et sa propre session : on peut donc ouvrir
-un onglet par personne.
+### Réseau HTTP, avec le canal Kaman
 
-Depuis un autre poste : ajouter `--hote 0.0.0.0` au serveur, copier `~/.kaman-ca/ca-racine.pem` sur ce poste par
-un moyen sûr (clé USB), puis `python3 client.py --serveur http://ADRESSE:8080 --racine ca-racine.pem`.
+```bash
+python3 -m kaman.soustraitant                                   # sous-traitant, port 8600
+python3 -m kaman --demo --reinitialiser --http --sous-traitant http://localhost:8600 --duree-exception 60
+cd ../kaman-frontend && npm run build && python3 client.py --serveur http://localhost:8080
+```
+
+Ouvrir http://localhost:5173. Chaque onglet a son propre canal et sa propre session. Depuis un autre poste : `--hote 0.0.0.0`
+côté serveur, copier `~/.kaman-ca/ca-racine.pem` sur ce poste par un moyen sûr, puis `client.py --racine ca-racine.pem`.
 
 ### Réseau HTTPS
 
 ```bash
 python3 -m kaman.soustraitant --https
-python3 -m kaman --demo --reinitialiser --sous-traitant https://localhost:8600
+python3 -m kaman --demo --reinitialiser --sous-traitant https://localhost:8600     # https://localhost:8443
 ```
 
-Ouvrir https://localhost:8443. Le certificat vient de notre CA : le navigateur affiche un avertissement tant que
-`ca-racine.pem` n'y est pas importé. L'application cliente évite cet avertissement.
+## Déployer sur Vercel
 
-### Agent IA
+L'API se déploie telle quelle (FastAPI, point d'entrée `index.py`, région Paris). La base est un PostgreSQL Neon relié au projet.
 
-Il fonctionne sans modèle, avec des règles simples. Pour un vrai modèle de langage, **sur cette machine** :
+1. **Secrets**, sur un poste de confiance : la clé de la CA y reste, seul son certificat racine part chez l'hébergeur.
+   ```bash
+   python -m outils.secrets --sortie .env.production --demo \
+     --origine https://kaman.vercel.app --api https://kaman-api.vercel.app
+   ```
+2. **Projet Vercel** depuis ce dépôt ; ajouter la base Neon (onglet Storage, ou `vercel integration add neon`) ;
+   copier les variables de `.env.production` dans les variables d'environnement du projet.
+3. **Jeu de démonstration** : il se charge seul au premier démarrage si `KAMAN_DEMO=1`. Pour le recharger :
+   `python -m kaman.garnir --env .env.production --base "$DATABASE_URL_UNPOOLED" --reinitialiser`.
+4. **Tâche nocturne** (`vercel.json`) : suspend les comptes au mot de passe temporaire expiré et détruit les dossiers échus.
 
-```bash
-llama-server -m Qwen3-4B-Q4_K_M.gguf --port 8090 -c 4096        # détecté automatiquement
-# ou, avec Ollama :
-ollama pull qwen3:4b
-python3 -m kaman --demo --ia http://localhost:11434 --ia-modele qwen3:4b
-```
+| Variable | Rôle |
+|---|---|
+| `DATABASE_URL` | PostgreSQL (adresse « pooled » de Neon) |
+| `KAMAN_CLE_COFFRE`, `KAMAN_SECRET` | Clé privée du coffre et secret HMAC : jamais dans la base |
+| `KAMAN_ORIGINES` | Adresse de l'interface, autorisée à appeler l'API |
+| `KAMAN_CA_RACINE`, `KAMAN_SERVEUR_*`, `KAMAN_SOUSTRAITANT_*` | Identités pour l'enveloppe de serveur à serveur |
+| `KAMAN_DEMO` | `1` : comptes fictifs, attaques simulées, remise à zéro |
+| `CRON_SECRET` | Jeton de la tâche nocturne |
 
-### Comptes de démonstration
+## Comptes de démonstration
 
 | Compte | Rôle |
 |---|---|
-| amina, joseph | usagers |
-| paul | agent de mairie, reçoit les dossiers |
-| claire | agente de mairie, n'a pas accès aux dossiers de Paul |
-| sophie | superviseure de la mairie |
+| amina, joseph | usagers ; Daniel attend l'accord d'Amina pour voir son nom |
+| paul, claire | agents de la mairie ; Claire a tenté d'ouvrir un dossier de Paul |
+| sophie | superviseure de la mairie ; une validation l'attend |
 | daniel, esther | agent et superviseure de l'université |
+| ines | administratrice sécurité : comptes, alertes, intégrité, jamais le contenu |
 
-Mot de passe commun : `demo-kaman-2026`. Ces comptes n'existent qu'avec `--demo`.
+Mot de passe commun : `demo-kaman-2026`. Ces comptes n'existent qu'en mode démonstration, et leur mot de passe ne peut pas être changé.
 
 ## Déroulé de la démonstration (6 minutes)
 
-Cinq onglets connectés d'avance : amina, joseph, claire, paul, sophie. Réseau HTTP.
-
 | Temps | Qui | Action | À faire remarquer |
 |---|---|---|---|
-| 0:00 | amina | Tableau de bord : qui a vu chaque donnée, signaler la tentative de Claire. Déposer avec le champ « religion », puis sans | Minimisation ; chiffrement avant l'envoi |
-| 0:50 | claire, paul | Claire : Attaques, dossier d'un collègue. Paul : « Traiter la demande » | Claire refusée ; Paul voit un pseudonyme, le motif et la commune |
-| 1:30 | paul, sophie | Demander le contact en citant le nom de l'usagère, puis valider | L'agent IA masque le nom ; deux personnes décident |
-| 2:20 | amina, joseph | Partager le téléphone avec joseph, qui le consulte ; retirer | L'usagère décide, pour un champ et une durée |
-| 3:10 | amina | « Qui a vu mes données ? », puis « Expliquer en clair » | Tout y est, refus compris |
-| 4:00 | sophie | Envoyer au sous-traitant ; demander un rapport à l'agent IA | Effectifs seulement ; catégorie rare retirée |
-| 5:00 | second écran | Poste de contrôle : espion, voleur, preuves. Puis falsifier le journal dans « Attaques simulées » | Rien de lisible, même en HTTP |
-
-Avec un modèle local, une réponse de l'agent IA peut prendre plusieurs dizaines de secondes sur un portable :
-lancer le rapport de Sophie à l'avance.
+| 0:00 | amina | Tableau de bord : « Vu par » sous chaque information, alerte rouge, « Signaler cet accès » | L'usager voit tout, refus compris |
+| 0:50 | amina, daniel | Accepter la demande de Daniel pour 5 min ; Daniel lit le nom, compte à rebours ; Amina referme | La personne décide, et reprend la main |
+| 1:50 | amina | « Nouvelle demande » avec le champ « religion » : refus du serveur ; puis sans | Minimisation imposée par le serveur, chiffrement avant l'envoi |
+| 2:40 | paul, sophie | Paul ouvre « Traiter la demande » (motif, commune seulement) ; demande d'accès motivée, validée par Sophie | Pseudonyme, finalité, deux personnes |
+| 3:40 | sophie | Sous-traitance : le lot exact, puis l'envoi dans une enveloppe signée et chiffrée | Effectifs seulement ; catégorie rare retirée |
+| 4:30 | n'importe qui | « Ce que voit un attaquant » : voler la base, falsifier le journal, dossier d'un collègue | Rien de lisible ; retouche localisée |
+| 5:20 | ines | Sécurité : journal intact, alertes ; suspendre un compte | Gérer les accès sans voir les données |
 
 ## La base de données
 
-SQLite, en deux fichiers : `donnees/donnees.db` (dossiers, valeurs chiffrées) et `~/.kaman-coffre/coffre.db` (clés, comptes,
-journal). Aucun serveur à installer. Pour un vrai service, PostgreSQL remplacerait SQLite : plusieurs machines, rôles SQL séparés.
+PostgreSQL, en trois schémas : `donnees` (dossiers, valeurs chiffrées), `coffre` (clés scellées, comptes, sessions, journal scellé)
+et `soustraitant` (ce que reçoit le prestataire, quand il est hébergé à côté pour la démonstration). La clé privée du coffre et le
+secret HMAC ne sont **pas** dans la base : une copie volée ne contient que du chiffré.
 
-Avec `--demo`, elle contient 553 dossiers fictifs (402 en mairie, 151 à l'université) et environ 1 600 lignes de journal.
-Les noms viennent de Wikidata (CC0) et les communes de Yaoundé sont pondérées par leur population au recensement de 2005
-(BUCREP). Les personnes sont composées au hasard : aucune liste nominative réelle n'est utilisée. La répartition des motifs
-et des filières est une hypothèse de l'équipe. Détail des sources : `kaman/jeu/sources.json`.
+En démonstration : 553 dossiers fictifs et environ 1 600 lignes de journal. Les noms viennent de Wikidata (CC0) et les communes de
+Yaoundé sont pondérées par leur population au recensement de 2005 (BUCREP). Les personnes sont composées au hasard : aucune liste
+nominative réelle n'est utilisée. Détail des sources : `kaman/jeu/sources.json`.
 
 ## Moindre privilège
 
 | Acteur | Peut | Ne peut pas |
 |---|---|---|
-| Usager | Lire, corriger, partager, effacer ses dossiers | Voir ceux des autres sans partage |
-| Agent | Voir ses dossiers, sous pseudonyme ; lire motif et commune | Voir les dossiers d'un collègue ; lire nom ou contact sans validation |
-| Superviseur | Valider, purger, voir statuts et journal du service | Lire le contenu d'un dossier |
+| Usager | Lire, corriger, partager, effacer ses dossiers ; accorder ou refuser certains accès | Voir ceux des autres sans partage |
+| Agent | Voir ses dossiers, sous pseudonyme ; ouvrir les champs d'une finalité | Voir les dossiers d'un collègue ; lire nom ou contact sans accord |
+| Superviseur | Valider, répondre aux signalements, purger, voir statuts et journal du service | Lire le contenu d'un dossier ; savoir qui est derrière un pseudonyme |
+| Sécurité (SSI) | Suspendre, réactiver, réinitialiser un compte ; voir l'intégrité et les alertes | Lire un dossier ; gérer son propre compte depuis l'écran SSI |
 | Bénéficiaire d'un partage | Lire les champs ouverts, jusqu'à la date prévue | Repartager, effacer |
 | Sous-traitant | Recevoir des effectifs | Interroger la base |
 | Agent IA | Lire des effectifs et un journal sous alias | Ouvrir un dossier, décider, écrire |
@@ -132,36 +143,17 @@ python3 -m outils.espion --ecoute 8081 --vers 8080 --mots Amina 699112233 demo-k
 python3 client.py --serveur http://localhost:8081       # dans kaman-frontend : le client passe par l'espion
 ```
 
-Il commence par un envoi témoin **non protégé**, qu'il lit entièrement, puis montre le trafic réel. `capture.pcap` (trafic réel)
-et `capture-temoin.pcap` (témoin en clair) s'ouvrent dans Wireshark (clic droit, Suivre, Flux TCP). Pour capturer directement avec Wireshark ou tcpdump :
+Il commence par un envoi témoin **non protégé**, qu'il lit entièrement, puis montre le trafic réel. `capture.pcap` et
+`capture-temoin.pcap` s'ouvrent dans Wireshark. Le script de preuves cherche les données des 550 personnes fictives dans la base
+(copiée comme par un voleur), chez le sous-traitant et dans la capture :
 
 ```bash
-sudo tcpdump -i lo -A 'tcp port 8080'
+python3 -m outils.preuves --base postgresql://… --capture capture.pcap --mots "Amina Exemple" 699112233
 ```
 
-De serveur à serveur : `python3 -m outils.espion --ecoute 8601 --vers 8600 --pcap capture-serveurs.pcap`, et lancer Kaman avec
-`--sous-traitant http://localhost:8601`.
-
-Le script de preuves cherche les données de toutes les personnes fictives dans la base, le coffre, les fichiers du
-sous-traitant et la capture :
-
-```bash
-python3 -m outils.preuves --capture capture.pcap --mots "Amina Exemple" 699112233
-```
-
-## Le poste de contrôle, sur le second écran
-
-Tableau de bord Streamlit qui montre en direct la vue de l'extérieur : messages captés par l'espion, base volée, fichier du
-sous-traitant, contrôles automatiques. Il ne lit que des fichiers et n'a aucune clé.
-
-```bash
-pip install -r requirements-controle.txt
-python3 -m outils.espion --ecoute 8081 --vers 8080 --mots Amina 699112233 --suivi suivi-client.jsonl
-streamlit run outils/controle.py            # http://localhost:8501
-```
-
-L'interface des usagers n'est volontairement pas en Streamlit : Streamlit calcule côté serveur, donc les données déchiffrées
-y passeraient, et le chiffrement dans le navigateur n'aurait plus de sens.
+Le poste de contrôle Streamlit (`streamlit run outils/controle.py -- --base postgresql://…`) montre la même chose en direct, sur un
+second écran ; il n'a aucune clé. L'interface des usagers n'est volontairement pas en Streamlit : il calcule côté serveur, donc
+les données déchiffrées y passeraient.
 
 ## Le canal Kaman, quand le réseau est en HTTP
 
@@ -175,81 +167,68 @@ client                                                              serveur
    │ 3. AES-256-GCM, messages numérotés  ◄────────────────────────►  │
 ```
 
-1. **Certificats.** Le serveur présente celui que la CA lui a délivré. Entre serveurs, les deux se présentent et se
-   vérifient. Un usager, lui, prouve son identité par mot de passe, à l'intérieur du canal.
-2. **Asymétrique.** ECDH P-256 éphémère, signé avec la clé du certificat. Le vol ultérieur de cette clé ne permet pas
-   de relire les échanges passés.
-3. **Symétrique.** Méthode, adresse, corps, réponse et session sont chiffrés. Un message rejoué ou modifié est refusé.
+Méthode, adresse, corps, réponse et session voyagent chiffrés ; un message rejoué ou modifié est refusé. En mode `--http`, toute
+requête hors du canal est refusée et le serveur ne distribue pas l'interface : c'est le rôle de l'application cliente, installée
+sur le poste avec la racine de la CA. En HTTPS, TLS suffit ; entre serveurs il est mutuel.
 
-En mode `--http`, toute requête hors du canal est refusée, et le serveur ne distribue pas l'interface : sur HTTP, un
-attaquant pourrait la modifier. C'est le rôle de l'application cliente, installée sur le poste avec la racine de la CA.
-En HTTPS, TLS suffit ; entre serveurs il est mutuel.
+## L'enveloppe Kaman, d'un serveur à l'autre chez un hébergeur
 
-Ce protocole est écrit pour le défi. En production, TLS 1.3 reste le bon choix dès qu'il est possible.
+Chez Vercel, TLS s'arrête à la frontière de l'hébergeur et le TLS mutuel est impossible. Chaque lot est donc **signé** par notre
+serveur (RSA-PSS, certificat de la CA Kaman) et **chiffré pour le seul sous-traitant** (clé AES-256 scellée en RSA-OAEP pour son
+certificat). Date, numéro et destinataire sont authentifiés : un message ancien, rejoué, altéré ou venu d'un inconnu est refusé.
+La réponse revient chiffrée avec la même clé et signée par le sous-traitant. L'hébergeur transporte, il ne lit pas.
 
 ## L'agent IA
 
 | Tâche | Ce qu'il reçoit | Garde-fou |
 |---|---|---|
-| Pseudonymiser un texte ou une justification | Ce texte | Il signale les noms ; le code remplace. Les règles s'appliquent toujours en plus |
-| Analyser le journal, l'expliquer à l'usager | Des actions comptées, agents sous alias | Les signaux d'alerte viennent de règles |
-| Rédiger un rapport sur la base | Des effectifs, anonymisés pour les dossiers | Quatre outils en lecture seule ; un nombre inventé fait rejeter le texte |
-| Contrôler la minimisation d'un formulaire | Une finalité et des noms de champs | Une donnée sensible n'est jamais déclarée nécessaire |
+| Pseudonymiser une justification | Ce texte | Il signale les noms ; le code remplace. Les règles s'appliquent toujours en plus |
+| Expliquer le journal | Des actions comptées, agents sous alias | Les signaux d'alerte viennent de règles |
+| Rédiger un rapport | Des effectifs anonymisés | Quatre outils en lecture seule ; un nombre inventé fait rejeter le texte |
+| Contrôler la minimisation d'un formulaire | Une finalité et des noms de champs | Une donnée sensible (art. 5) n'est jamais déclarée nécessaire |
 
-Il n'ouvre aucun dossier et ne décide d'aucun accès. Ses interventions sont journalisées sous « Agent IA ». Le journal
-lui-même est écrit par le code, pas par le modèle : une preuve ne doit pas dépendre d'un texte généré.
-Le modèle est local car l'article 32 soumet à autorisation l'envoi de données personnelles à l'étranger ; une adresse
-distante est refusée au démarrage.
-
-## Anonymisation pour le sous-traitant
-
-Il reçoit des nombres de personnes par catégorie, jamais une ligne par personne. Une catégorie de moins de 5 personnes
-est retirée, et les effectifs sont arrondis au multiple de 5 inférieur. Pour compter, le coffre ouvre seulement
-les rubriques à liste fermée déclarées dans la règle (motif et commune, ou filière) : c'est l'unique lecture faite par le
-serveur.
+Il n'ouvre aucun dossier et ne décide d'aucun accès ; ses interventions sont journalisées. Le modèle est local (article 32 :
+transfert à l'étranger soumis à autorisation) ; une adresse distante est refusée. Hébergé, sans modèle, l'assistant répond avec ses
+seules règles.
 
 ## Lien avec la loi n° 2024/017 du 23 décembre 2024
 
 | Article | Exigence | Dans le prototype |
 |---|---|---|
-| 7, 15 | Confidentialité sur les réseaux, transmissions comprises | HTTPS ou canal Kaman |
-| 9 | Consentement, ou dérogation prévue | Base juridique par service ; retrait qui coupe l'accès |
+| 7, 15 | Confidentialité sur les réseaux, transmissions comprises | HTTPS, canal Kaman, enveloppe de serveur à serveur |
+| 9 | Consentement, ou dérogation prévue | Base juridique par service ; retrait qui coupe l'accès ; accès accordés par la personne |
 | 11 | Finalités déterminées | Champs et finalités fermés par la règle |
-| 12, 42 | Données exactes, rectification | Correction par l'usager ou la personne qu'il autorise |
-| 13 | Conservation limitée | Accès bloqué à l'échéance, purge |
-| 16, 26, 30 | Garanties du sous-traitant | Données anonymisées, serveur authentifié |
-| 21 | Information lors de la collecte | Notice affichée avant le formulaire |
-| 22 (2) | Chiffrement et accès restreints | Chiffrement par champ, rôle et affectation |
+| 12, 38, 42 | Données exactes, rectification | Correction par l'usager ou la personne qu'il autorise |
+| 13 | Conservation limitée | Accès bloqué à l'échéance, purge nocturne |
+| 16, 26, 30 | Garanties du sous-traitant | Données anonymisées, émetteur et destinataire authentifiés |
+| 21 | Information lors de la collecte | Notice dans la fenêtre « Nouvelle demande » |
+| 22 (2) | Chiffrement et accès restreints | Chiffrement par champ, rôle, affectation, comptes suspendables |
 | 27 (1) | Constater qui a lu quoi, et quand | Journal scellé, consultable par l'usager |
 | 32 | Transfert à l'étranger soumis à autorisation | Modèle d'IA local |
 | 36 | Interconnexion encadrée | Pseudonymes distincts par service |
-| 39, 43 | Accès et copie des données | Tableau de bord, téléchargement au format JSON |
-| 37, 38 | Effacement | Destruction des valeurs et des clés |
+| 37, 39, 43 | Accès et copie des données | Tableau de bord, export complet au format JSON |
 
 Les bases juridiques et durées choisies sont des hypothèses de démonstration, à valider par un juriste.
 
 ## Limites connues
 
-- Qui contrôle le serveur **et** le coffre peut ouvrir les données : ici, les deux tournent dans le même processus.
-  En production, le coffre irait sur une machine séparée ou un module matériel (HSM).
-- La clé du coffre est protégée par les droits du fichier, pas par une phrase secrète.
-- Pour la démonstration, la CA est sur la même machine que les serveurs, et il n'y a pas de liste de révocation.
-- En HTTPS sans l'application cliente, le serveur distribue le code JavaScript : compromis, il pourrait le piéger.
-- Le canal cache le contenu, pas l'adresse du serveur, la taille ni l'heure des messages.
-- Une base volée révèle encore des métadonnées : pseudonymes, statuts, dates, noms des champs.
-- La pseudonymisation de texte libre peut manquer un nom, surtout écrit en minuscules, ou masquer un mot ordinaire à
-  majuscule : une relecture humaine reste nécessaire. Essayée avec Qwen3 4B sur un portable : 5 à 60 secondes par tâche.
-- Le contrôle des rapports porte sur les nombres présents, pas sur le sens des phrases.
-- Comparer plusieurs envois successifs au sous-traitant peut encore révéler une tendance.
-- Une personne autorisée peut recopier ce qu'elle voit ; l'expiration efface l'écran, pas sa mémoire.
-- Le remplacement du coffre entier par une ancienne copie n'est pas détecté ; il faudrait publier le dernier sceau ailleurs.
-- Pas d'authentification à deux facteurs, de sauvegarde, ni de notification de violation (art. 22 (1)).
+- Qui contrôle le serveur **et** ses secrets peut ouvrir les données : le coffre tourne dans le même processus. En production, il
+  irait sur une machine séparée ou un module matériel (HSM). Hébergé, la clé du coffre vit dans les variables secrètes de Vercel.
+- Le serveur distribue le code de l'interface : compromis, il pourrait le piéger (l'application cliente locale évite ce risque).
+- Le canal et l'enveloppe cachent le contenu, pas l'adresse, la taille ni l'heure des messages. Une base volée révèle encore des
+  métadonnées : pseudonymes, statuts, dates, noms des champs, identifiants de connexion.
+- Une personne autorisée peut recopier ce qu'elle voit ; la fin d'un accès efface l'écran, pas sa mémoire.
+- Le remplacement de toute la base par une ancienne copie n'est pas détecté ; il faudrait publier le dernier sceau ailleurs.
+- La pseudonymisation de texte libre peut manquer un nom ; une relecture humaine reste nécessaire.
+- Pas d'authentification à deux facteurs, de sauvegarde chiffrée, ni de notification de violation (art. 22 (1)).
 
 ## Tests
 
 ```bash
-python3 -m pytest -q
+python3 -m pytest -q          # base de test : KAMAN_TEST_BASE, sinon le conteneur local (kaman_test)
 ```
 
-Ils couvrent les scénarios T01 à T07 de la conception, le canal (rejeu, altération, faux serveur, certificat volé), le
-partage, l'anonymisation de serveur à serveur et les garde-fous de l'agent IA.
+58 tests : scénarios T01 à T07 de la conception, consentement de la personne et révocation, comptes et mots de passe temporaires,
+blocage en base, masquage des usagers pour le personnel, canal (rejeu, altération, faux serveur), enveloppe (rejeu, altération,
+intrus, faux destinataire), anonymisation, jeu complet, point d'entrée hébergé et garde-fous de l'agent IA. Le parcours de
+recette dans un navigateur est dans kaman-frontend (`tests/parcours.py`).

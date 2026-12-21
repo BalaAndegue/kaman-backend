@@ -31,6 +31,12 @@ def charger_regles(dossier: Path) -> dict:
             inconnus = set(f["champs"]) - r["champs"].keys()
             if inconnus:
                 raise ValueError(f"{chemin.name} : finalité {nom}, champs inconnus {sorted(inconnus)}")
+            # Qui ouvre un accès exceptionnel : un superviseur (deux personnes) ou la personne concernée.
+            v = f.get("exceptionnel", False)
+            if v not in (False, True, "superviseur", "usager"):
+                raise ValueError(f"{chemin.name} : finalité {nom}, valideur inconnu {v!r}")
+            f["validation"] = "superviseur" if v is True else (v or None)
+            f["exceptionnel"] = f["validation"] is not None
         st = r["sous_traitance"]
         if st["seuil"] < 5 or any("choix" not in r["champs"].get(c, {}) for c in st["champs"]):
             raise ValueError(f"{chemin.name} : sous-traitance, seuil trop bas ou champ sans liste fermée")
@@ -82,8 +88,10 @@ def decider_lecture(regle, acteur, dossier, finalite, maintenant, autorisation=N
         return bloque
     if f["exceptionnel"]:
         if autorisation is None:
-            return refus("Accès exceptionnel sans validation en cours")
-        return Decision(True, "Accès exceptionnel validé par une autre personne", tuple(f["champs"]))
+            return refus("Accès exceptionnel sans accord en cours" if f["validation"] == "usager"
+                         else "Accès exceptionnel sans validation en cours")
+        return Decision(True, "Accès accordé par la personne concernée" if f["validation"] == "usager"
+                        else "Accès exceptionnel validé par une autre personne", tuple(f["champs"]))
     return Decision(True, "Agent affecté, finalité conforme", tuple(f["champs"]))
 
 
@@ -116,8 +124,9 @@ def decider_demande_exception(regle, acteur, dossier, finalite, maintenant) -> D
     f = regle["finalites"].get(finalite)
     if f is None or not f["exceptionnel"]:
         return refus("Cette finalité n'ouvre pas d'accès exceptionnel")
+    qui = "à la personne concernée" if f["validation"] == "usager" else "au superviseur"
     return _contexte_agent(regle, acteur, dossier, maintenant) or Decision(
-        True, "Demande transmise au superviseur", tuple(f["champs"]))
+        True, f"Demande transmise {qui}", tuple(f["champs"]))
 
 
 def decider_statut(regle, acteur, dossier, statut, maintenant) -> Decision:
@@ -126,7 +135,18 @@ def decider_statut(regle, acteur, dossier, statut, maintenant) -> Decision:
     return _contexte_agent(regle, acteur, dossier, maintenant) or Decision(True, f"Statut : {statut}")
 
 
+def decider_consentement(est_proprietaire: bool, demande) -> Decision:
+    """Accès soumis à la personne concernée : elle seule accepte ou refuse, pour une durée qu'elle choisit."""
+    if demande["valideur"] != "usager":
+        return refus("Cette demande est validée par un superviseur")
+    if not est_proprietaire:
+        return refus("Seule la personne concernée peut répondre")
+    return Decision(True, "Réponse de la personne concernée")
+
+
 def decider_validation(acteur, demande) -> Decision:
+    if demande["valideur"] != "superviseur":
+        return refus("Cette demande attend la réponse de la personne concernée")
     if acteur["role"] != "superviseur" or acteur["service"] != demande["service"]:
         return refus("Seul un superviseur du service peut décider")
     if acteur["id"] == demande["agent_id"]:

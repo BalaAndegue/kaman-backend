@@ -7,7 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import kaman.ia as ia
-from kaman.app import creer_app
+from conftest import nouvelle_app
 from kaman.ca import Autorite, CertificatRefuse, verifier_certificat
 from kaman.canal import CanalRefuse, CanalServeur, ClientServeur
 from kaman.demo import MOT_DE_PASSE, chiffrer, garnir, personnes
@@ -51,7 +51,7 @@ def relier(serveur_asgi, identite, attendu, espion=None):
 
 @pytest.fixture
 def serveur(tmp_path, ca):
-    app = creer_app(tmp_path / "d", tmp_path / "c", demo=True, modele=ABSENT)
+    app = nouvelle_app(demo=True, modele=ABSENT)
     garnir(app, int(time.time()), volume=True)
     return CanalServeur(app, ca.identite(tmp_path / "c", NOM_SERVEUR))
 
@@ -92,7 +92,7 @@ def test_rejeu_et_alteration_refuses(serveur, tmp_path, ca):
 
 def test_faux_serveur_detecte(tmp_path, ca):
     pirate = Autorite(tmp_path / "ca-pirate")
-    app = creer_app(tmp_path / "d", tmp_path / "c", modele=ABSENT)
+    app = nouvelle_app(modele=ABSENT)
     ici = ca.identite(tmp_path / "x", "poste")
     faux = CanalServeur(app, pirate.identite(tmp_path / "p", NOM_SERVEUR))
     with pytest.raises(CertificatRefuse):
@@ -121,7 +121,7 @@ def test_envoi_anonymise_de_serveur_a_serveur(tmp_path, ca):
     vus = []
     st = relier(creer_soustraitant(tmp_path / "st", ca.identite(tmp_path / "i", NOM)),
                 ca.identite(tmp_path / "c", NOM_SERVEUR), NOM, vus)
-    app = creer_app(tmp_path / "d", tmp_path / "c", demo=True, modele=ABSENT, soustraitant=st)
+    app = nouvelle_app(demo=True, modele=ABSENT, soustraitant=st)
     garnir(app, int(time.time()), volume=True)
     sophie = TestClient(app, base_url="https://localhost")
     sophie.post("/api/connexion", json={"identifiant": "sophie", "mot_de_passe": MOT_DE_PASSE})

@@ -33,8 +33,27 @@ def _ecrire_prive(chemin: Path, contenu: bytes):
         f.write(contenu)
 
 
+def lire_pem(texte: str) -> bytes:
+    """Accepte un PEM brut, un PEM aux retours à la ligne échappés (variables d'environnement) ou du base64."""
+    texte = texte.strip()
+    if texte.startswith("-----BEGIN"):
+        return texte.replace("\\n", "\n").encode()
+    return base64.b64decode(texte)
+
+
 class Coffre:
-    def __init__(self, dossier: Path):
+    """Clé privée RSA du coffre et secret HMAC. Ni l'une ni l'autre ne sont stockés dans la base."""
+
+    def __init__(self, cle: rsa.RSAPrivateKey, secret: bytes):
+        if len(secret) < 32:
+            raise ValueError("secret du coffre trop court (32 octets au moins)")
+        self._cle, self._secret, self._categories = cle, secret, {}
+        self.publique = b64(self._cle.public_key().public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo))
+
+    @classmethod
+    def depuis_dossier(cls, dossier: Path) -> "Coffre":
+        """Poste local : clés créées au premier lancement, dans un dossier lisible par le seul propriétaire."""
         dossier.mkdir(parents=True, exist_ok=True, mode=0o700)
         pem, secret = dossier / "coffre.pem", dossier / "secret.bin"
         if not pem.exists():
@@ -43,10 +62,16 @@ class Coffre:
                           serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
         if not secret.exists():
             _ecrire_prive(secret, secrets.token_bytes(32))
-        self._cle = serialization.load_pem_private_key(pem.read_bytes(), password=None)
-        self._secret = secret.read_bytes()
-        self.publique = b64(self._cle.public_key().public_bytes(
-            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo))
+        return cls(serialization.load_pem_private_key(pem.read_bytes(), password=None), secret.read_bytes())
+
+    @classmethod
+    def depuis_env(cls, env=os.environ) -> "Coffre":
+        """Hébergement (Vercel) : clés fournies par des variables secrètes, jamais par la base."""
+        try:
+            pem, secret = env["KAMAN_CLE_COFFRE"], env["KAMAN_SECRET"]
+        except KeyError as e:
+            raise RuntimeError(f"variable d'environnement manquante : {e.args[0]}") from None
+        return cls(serialization.load_pem_private_key(lire_pem(pem), password=None), bytes.fromhex(secret.strip()))
 
     def _hmac(self, usage: str, message: str) -> str:
         return hmac.new(self._secret, f"{usage}\x00{message}".encode(), hashlib.sha256).hexdigest()
@@ -69,7 +94,17 @@ class Coffre:
     def ouvrir_categorie(self, dossier_id: str, champ: str, ligne, choix: list):
         """Seule lecture faite par le serveur : une rubrique à liste fermée, pour les statistiques.
 
-        Une valeur hors liste est écartée : elle pourrait identifier quelqu'un."""
+        Une valeur hors liste est écartée : elle pourrait identifier quelqu'un.
+        Le résultat est gardé en mémoire (une catégorie, jamais une valeur libre) pour ne pas tout redéchiffrer."""
+        repere = (dossier_id, champ, ligne["iv"])
+        if repere in self._categories:
+            return self._categories[repere]
+        if len(self._categories) > 50_000:
+            self._categories.clear()
+        self._categories[repere] = valeur = self._ouvrir_categorie(dossier_id, champ, ligne, choix)
+        return valeur
+
+    def _ouvrir_categorie(self, dossier_id: str, champ: str, ligne, choix: list):
         cle = self._cle.decrypt(base64.b64decode(ligne["enveloppe"]), OAEP)
         try:
             valeur = AESGCM(cle).decrypt(base64.b64decode(ligne["iv"]), base64.b64decode(ligne["chiffre"]),

@@ -1,5 +1,6 @@
 """Scénarios T01 à T07 de la conception, plus les attaques simulées."""
 import base64
+import json
 import uuid
 
 import pytest
@@ -10,7 +11,7 @@ from fastapi.testclient import TestClient
 
 import kaman.app as module
 from kaman import moteur
-from kaman.app import creer_app
+from conftest import nouvelle_app
 from kaman.coffre import OAEP, b64
 from kaman.demo import MOT_DE_PASSE, chiffrer, garnir
 
@@ -34,8 +35,8 @@ def horloge(monkeypatch):
 
 
 @pytest.fixture
-def appli(tmp_path, horloge):
-    a = creer_app(tmp_path / "donnees", tmp_path / "coffre", demo=True)
+def appli(horloge):
+    a = nouvelle_app(demo=True)
     garnir(a, horloge.t)
     return a
 
@@ -129,9 +130,14 @@ def test_t05_correction_avec_identite(client):
 
 def test_t06_base_volee_illisible(client, appli):
     i, _ = deposer(client("amina"))
-    octets = appli.state.base.chemin.read_bytes()
-    for texte in (*MAIRIE.values(), "amina"):
-        assert texte.encode() not in octets
+    with appli.state.base.ouvrir() as c:
+        def copier(tables):
+            return json.dumps([c.execute(f"SELECT * FROM {t}").fetchall() for t in tables], default=str, ensure_ascii=False)
+        metier, tout = copier(("donnees.dossiers", "donnees.valeurs")), copier(module.TABLES_VOLEES)
+    for texte in (*MAIRIE.values(), "amina"):  # le schéma métier ne contient même pas l'identifiant de connexion
+        assert texte not in metier
+    for texte in MAIRIE.values():  # la base entière ne contient aucune valeur personnelle
+        assert texte not in tout
     r = client("amina").post("/api/demo/vol-base", json={"recherche": "Amina Test"}).json()
     assert r["occurrences"] == 0 and r["lignes"]
 
@@ -175,9 +181,12 @@ def test_effacement_detruit_les_cles(client, appli):
     amina = client("amina")
     i, _ = deposer(amina)
     with appli.state.base.ouvrir() as c:
-        enveloppe = c.execute("SELECT enveloppe FROM coffre.cles WHERE dossier_id=?", (i,)).fetchone()[0]
+        assert c.execute("SELECT count(*) AS n FROM coffre.cles WHERE dossier_id=%s", (i,)).fetchone()["n"] == 4
     assert amina.delete(f"/api/dossiers/{i}").status_code == 200
-    assert enveloppe.encode() not in appli.state.base.chemin_coffre.read_bytes()
+    with appli.state.base.ouvrir() as c:
+        for table in ("coffre.cles", "donnees.valeurs", "donnees.dossiers"):
+            colonne = "id" if table == "donnees.dossiers" else "dossier_id"
+            assert c.execute(f"SELECT count(*) AS n FROM {table} WHERE {colonne}=%s", (i,)).fetchone()["n"] == 0
     assert amina.get("/api/journal").json()["entrees"][0]["action"] == "effacement"
 
 
@@ -222,7 +231,7 @@ def test_chiffrement_invalide_refuse(client):
 
 
 def test_attaques_absentes_hors_demo(tmp_path):
-    c = TestClient(creer_app(tmp_path / "d", tmp_path / "c"), base_url="https://localhost")
+    c = TestClient(nouvelle_app(), base_url="https://localhost")
     assert c.post("/api/demo/vol-base", json={}).status_code in (404, 405)
 
 
@@ -237,7 +246,7 @@ def test_interface_servie_sans_le_reste(tmp_path):
     public.mkdir(parents=True)
     (public / "index.html").write_text("accueil")
     (tmp_path / "frontend" / "secret.txt").write_text("non")
-    c = TestClient(creer_app(tmp_path / "d", tmp_path / "c", interface=public), base_url="https://localhost")
+    c = TestClient(nouvelle_app(interface=public), base_url="https://localhost")
     assert c.get("/").text == "accueil"
     assert c.get("/%2e%2e/secret.txt").status_code == 404
     assert c.get("/api/config").status_code == 200

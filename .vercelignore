@@ -1,0 +1,14 @@
+tests/
+outils/
+.streamlit/
+donnees/
+donnees-soustraitant/
+*.pcap
+*.jsonl
+.env*
+.venv/
+__pycache__/
+.pytest_cache/
+requirements-dev.txt
+requirements-controle.txt
+README.md

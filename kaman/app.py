@@ -1,16 +1,15 @@
-"""API du prototype Kaman. Sert aussi l'interface (dépôt kaman-frontend), sur la même origine."""
+"""API Kaman. En local, sert aussi l'interface (dépôt kaman-frontend, dossier dist/) sur la même origine."""
 import base64
 import hashlib
+import json
 import secrets
-import shutil
-import sqlite3
-import tempfile
 import time
 import uuid
-from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import psycopg
 from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -20,19 +19,47 @@ from pydantic import BaseModel, ConfigDict, Field
 from . import ia, moteur
 from .anonymisation import anonymiser
 from .base import Base, Refus
-from .canal import CanalRefuse, ClientServeur
 from .ca import CertificatRefuse
+from .canal import CanalRefuse, ClientServeur
 from .coffre import Coffre, hacher, verifier
-from .demo import COMPTES, MOT_DE_PASSE
+from .demo import COMPTES, MOT_DE_PASSE, garnir
 
 ICI = Path(__file__).parent
+VERSION = "4.0"
 DUREE_SESSION = 3600
 ESSAIS_MAX, BLOCAGE = 5, 60
+DUREE_TEMPORAIRE = 24 * 3600
+DUREES_CONSENTEMENT = (5, 15, 60)  # minutes, au choix de la personne concernée
 EMPREINTE_FACTICE = hacher("compte inexistant")
+SYSTEME = {"nom": "Système Kaman", "identifiant": "systeme", "role": "systeme", "service": None}
+COMPTES_DEMO = {identifiant for identifiant, *_ in COMPTES}
 
 
 def maintenant() -> int:
     return int(time.time())
+
+
+def empreinte_jeton(jeton: str) -> str:
+    return hashlib.sha256(jeton.encode()).hexdigest()
+
+
+def duree_lisible(secondes: int) -> str:
+    return f"{secondes // 60} min" if secondes >= 60 and secondes % 60 == 0 else f"{secondes} s"
+
+
+@dataclass
+class Config:
+    base: str                          # adresse PostgreSQL
+    coffre: Coffre
+    demo: bool = False
+    duree_exception: int = 300
+    interface: Path | None = None
+    modele: ia.Modele | None = None
+    soustraitant: ClientServeur | None = None
+    lots_soustraitant: object | None = None  # stockage du sous-traitant hébergé à côté (démonstration)
+    origines: tuple = ()               # origines admises en plus de la sienne (interface hébergée ailleurs)
+    secret_taches: str | None = None   # jeton du planificateur (CRON_SECRET)
+    hebergement: str = "local"
 
 
 class Strict(BaseModel):
@@ -53,6 +80,11 @@ class Connexion(Strict):
 class Inscription(Strict):
     identifiant: str = Field(pattern=r"^[a-z0-9._-]{3,32}$")
     mot_de_passe: str = Field(min_length=12, max_length=200)
+
+
+class ChangementMotDePasse(Strict):
+    ancien: str = Field(max_length=200)
+    nouveau: str = Field(min_length=12, max_length=200)
 
 
 class Depot(Strict):
@@ -81,6 +113,11 @@ class DemandeException(Strict):
     dossier_id: str = Field(max_length=40)
     finalite: str = Field(max_length=60)
     justification: str = Field(min_length=10, max_length=300)
+
+
+class DecisionException(Strict):
+    accepter: bool
+    minutes: int | None = None
 
 
 class Partage(Strict):
@@ -114,38 +151,45 @@ class Audit(Strict):
     champs: list[str] = Field(min_length=1, max_length=12)
 
 
-class DecisionException(Strict):
-    accepter: bool
-
-
 class Recherche(Strict):
     recherche: str = Field(default="", max_length=100)
 
 
-def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: int = 300,
-              interface: Path | None = None, modele: ia.Modele | None = None,
-              soustraitant: ClientServeur | None = None) -> FastAPI:
+class Suspension(Strict):
+    suspendre: bool
+
+
+# Ce que copie un voleur : tout, sauf les jetons de session (de toute façon hachés).
+TABLES_VOLEES = ("donnees.dossiers", "donnees.valeurs", "coffre.comptes", "coffre.cles", "coffre.exceptions",
+                 "coffre.partages", "coffre.signalements", "coffre.journal", "coffre.tete", "coffre.lots")
+
+
+def creer_app(config: Config) -> FastAPI:
     regles = moteur.charger_regles(ICI / "regles")
-    cles = Coffre(coffre)
-    base = Base(donnees, coffre, cles)
-    modele = modele or ia.Modele("http://localhost:8090")
-    essais: dict[str, list] = {}
+    cles = config.coffre
+    base = Base(config.base, cles)
+    modele = config.modele or ia.Modele.absent()
+    soustraitant, demo, duree_exception = config.soustraitant, config.demo, config.duree_exception
+    origines = set(config.origines)
 
     app = FastAPI(title="Kaman", docs_url=None, redoc_url=None, openapi_url=None)
-    app.state.base, app.state.regles = base, regles
+    app.state.base, app.state.regles, app.state.config = base, regles, config
 
     @app.middleware("http")
     async def entetes(request: Request, suite):
         origine = request.headers.get("origin")
-        if request.method not in ("GET", "HEAD") and origine and urlsplit(origine).netloc != request.headers.get("host"):
+        if (request.method not in ("GET", "HEAD") and origine and origine not in origines
+                and urlsplit(origine).netloc != request.headers.get("host")):
             return JSONResponse({"erreur": "Origine refusée"}, 403)
         reponse = await suite(request)
         reponse.headers["Content-Security-Policy"] = (
-            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; font-src 'self'; "
-            "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+            "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; "
+            "font-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
         reponse.headers["X-Content-Type-Options"] = "nosniff"
         reponse.headers["Referrer-Policy"] = "no-referrer"
-        reponse.headers["Cache-Control"] = "no-store"
+        reponse.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+        if request.url.path.startswith("/api/"):
+            reponse.headers["Cache-Control"] = "no-store"
         return reponse
 
     @app.exception_handler(Refus)
@@ -160,18 +204,38 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
 
     # --- Outils communs ---
 
+    def suspendre(c, compte, motif, par=SYSTEME):
+        """Suspend un compte : sessions fermées, accès exceptionnels en cours refermés."""
+        c.execute("UPDATE coffre.comptes SET etat = 'suspendu' WHERE id = %s", (compte["id"],))
+        c.execute("DELETE FROM coffre.sessions WHERE compte_id = %s", (compte["id"],))
+        c.execute("""UPDATE coffre.exceptions SET etat = 'révoquée', expire_le = %s
+                     WHERE agent_id = %s AND etat IN ('en attente', 'acceptée')""", (maintenant(), compte["id"]))
+        base.journaliser(c, maintenant(), par, "suspension de compte",
+                         moteur.Decision(True, f"Compte {compte['identifiant']} : {motif}"))
+
+    def regulariser(c):
+        """Suspend les comptes dont le mot de passe temporaire a expiré (sans attendre qu'ils se connectent)."""
+        for l in c.execute("""SELECT * FROM coffre.comptes WHERE etat = 'actif' AND temporaire_jusqu_au IS NOT NULL
+                              AND temporaire_jusqu_au <= %s FOR UPDATE""", (maintenant(),)).fetchall():
+            suspendre(c, l, "mot de passe temporaire expiré")
+
     def acteur(c, request: Request, *roles):
-        jeton = hashlib.sha256(request.cookies.get("session", "").encode()).hexdigest()
+        jeton = empreinte_jeton(request.cookies.get("session", ""))
         l = c.execute("""SELECT p.* FROM coffre.sessions s JOIN coffre.comptes p ON p.id = s.compte_id
-                         WHERE s.jeton = ? AND s.expire_le > ?""", (jeton, maintenant())).fetchone()
+                         WHERE s.jeton = %s AND s.expire_le > %s""", (jeton, maintenant())).fetchone()
         if l is None:
             raise Refus(401, "Connexion requise")
+        if l["etat"] != "actif":
+            raise Refus(403, "Compte suspendu : contactez l'administrateur sécurité")
+        if l["temporaire_jusqu_au"] and l["temporaire_jusqu_au"] <= maintenant():
+            suspendre(c, l, "mot de passe temporaire expiré")
+            raise Refus(401, "Mot de passe temporaire expiré : compte suspendu")
         if roles and l["role"] not in roles:
             raise Refus(403, "Action non prévue pour votre rôle")
         return dict(l)
 
     def trouver(c, dossier_id):
-        l = c.execute("SELECT * FROM dossiers WHERE id = ?", (dossier_id,)).fetchone()
+        l = c.execute("SELECT * FROM donnees.dossiers WHERE id = %s", (dossier_id,)).fetchone()
         if l is None:
             raise Refus(404, "Dossier introuvable")
         return dict(l)
@@ -189,25 +253,33 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
             raise Refus(code, d.motif)
 
     def partage_de(c, a, dossier_id):
-        return c.execute("SELECT * FROM coffre.partages WHERE dossier_id = ? AND beneficiaire_id = ?",
+        return c.execute("SELECT * FROM coffre.partages WHERE dossier_id = %s AND beneficiaire_id = %s",
                          (dossier_id, a["id"])).fetchone() if a["role"] == "usager" else None
 
     def exiger_proprietaire(c, a, dossier, action):
         if not proprietaire(a, dossier):
             trancher(c, a, action, moteur.refus("Ce dossier ne vous appartient pas"), dossier)
 
-    def verifier_mot_de_passe(identifiant, mot_de_passe, empreinte):
-        """Renvoie vrai si le mot de passe est bon ; bloque une minute après cinq échecs."""
-        echecs = [t for t in essais.get(identifiant, []) if t > maintenant() - BLOCAGE]
-        if len(echecs) >= ESSAIS_MAX:
+    def verifier_mot_de_passe(c, identifiant, mot_de_passe, empreinte):
+        """Vrai si le mot de passe est bon ; bloque une minute après cinq échecs (compté en base, tous serveurs)."""
+        t = maintenant()
+        echecs = c.execute("SELECT count(*) AS n FROM coffre.essais WHERE identifiant = %s AND date > %s",
+                           (identifiant, t - BLOCAGE)).fetchone()["n"]
+        if echecs >= ESSAIS_MAX:
             raise Refus(429, "Trop d'essais : patientez une minute")
         if verifier(mot_de_passe, empreinte):
-            essais.pop(identifiant, None)
+            c.execute("DELETE FROM coffre.essais WHERE identifiant = %s", (identifiant,))
             return True
-        if len(essais) > 10_000:
-            essais.clear()
-        essais[identifiant] = echecs + [maintenant()]
+        c.execute("DELETE FROM coffre.essais WHERE date <= %s", (t - BLOCAGE,))
+        c.execute("INSERT INTO coffre.essais VALUES(%s, %s)", (identifiant, t))
         return False
+
+    def ouvrir_session(c, compte, reponse: Response):
+        jeton = secrets.token_urlsafe(32)
+        c.execute("DELETE FROM coffre.sessions WHERE expire_le <= %s", (maintenant(),))
+        c.execute("INSERT INTO coffre.sessions VALUES(%s, %s, %s)",
+                  (empreinte_jeton(jeton), compte["id"], maintenant() + DUREE_SESSION))
+        reponse.set_cookie("session", jeton, max_age=DUREE_SESSION, httponly=True, secure=True, samesite="strict")
 
     def controler_valeur(v: Valeur):
         try:
@@ -220,13 +292,19 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
             raise Refus(422, "Chiffrement invalide")
 
     def ranger(c, dossier_id, champ, v: Valeur):
-        c.execute("INSERT OR REPLACE INTO valeurs VALUES(?,?,?,?)", (dossier_id, champ, v.iv, v.chiffre))
-        c.execute("INSERT OR REPLACE INTO coffre.cles VALUES(?,?,?)", (dossier_id, champ, v.cle))
+        c.execute("""INSERT INTO donnees.valeurs VALUES(%s, %s, %s, %s) ON CONFLICT (dossier_id, champ)
+                     DO UPDATE SET iv = EXCLUDED.iv, chiffre = EXCLUDED.chiffre""", (dossier_id, champ, v.iv, v.chiffre))
+        c.execute("""INSERT INTO coffre.cles VALUES(%s, %s, %s) ON CONFLICT (dossier_id, champ)
+                     DO UPDATE SET enveloppe = EXCLUDED.enveloppe""", (dossier_id, champ, v.cle))
 
     def detruire(c, dossier_id):
-        for table in ("valeurs", "coffre.cles", "coffre.exceptions", "coffre.partages", "coffre.signalements"):
-            c.execute(f"DELETE FROM {table} WHERE dossier_id = ?", (dossier_id,))
-        c.execute("DELETE FROM dossiers WHERE id = ?", (dossier_id,))
+        for table in ("donnees.valeurs", "coffre.cles", "coffre.exceptions", "coffre.partages", "coffre.signalements"):
+            c.execute(f"DELETE FROM {table} WHERE dossier_id = %s", (dossier_id,))
+        c.execute("DELETE FROM donnees.dossiers WHERE id = %s", (dossier_id,))
+
+    def proteger_demo(compte):
+        if demo and compte["identifiant"] in COMPTES_DEMO:
+            raise Refus(409, "Compte de démonstration partagé : il reste tel quel pour tous les visiteurs")
 
     # --- Comptes ---
 
@@ -234,49 +312,87 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
     def inscription(corps: Inscription):
         with base.ouvrir() as c:
             try:
-                c.execute("INSERT INTO coffre.comptes(identifiant, empreinte, role) VALUES(?,?,'usager')",
-                          (corps.identifiant, hacher(corps.mot_de_passe)))
-            except sqlite3.IntegrityError:
+                c.execute("""INSERT INTO coffre.comptes(identifiant, empreinte, role, cree_le)
+                             VALUES(%s, %s, 'usager', %s)""", (corps.identifiant, hacher(corps.mot_de_passe), maintenant()))
+            except psycopg.errors.UniqueViolation:
                 raise Refus(409, "Identifiant déjà pris") from None
         return {"ok": True}
 
     @app.post("/api/connexion")
     def connexion(corps: Connexion, reponse: Response):
         with base.ouvrir() as c:
-            l = c.execute("SELECT * FROM coffre.comptes WHERE identifiant = ?", (corps.identifiant,)).fetchone()
-            bon = verifier_mot_de_passe(corps.identifiant, corps.mot_de_passe,
+            regulariser(c)
+            l = c.execute("SELECT * FROM coffre.comptes WHERE identifiant = %s", (corps.identifiant,)).fetchone()
+            bon = verifier_mot_de_passe(c, corps.identifiant, corps.mot_de_passe,
                                         l["empreinte"] if l else EMPREINTE_FACTICE)
             if not (l and bon):
                 raise Refus(401, "Identifiant ou mot de passe incorrect")
-            jeton = secrets.token_urlsafe(32)
-            c.execute("DELETE FROM coffre.sessions WHERE expire_le <= ?", (maintenant(),))
-            c.execute("INSERT INTO coffre.sessions VALUES(?,?,?)",
-                      (hashlib.sha256(jeton.encode()).hexdigest(), l["id"], maintenant() + DUREE_SESSION))
-        reponse.set_cookie("session", jeton, max_age=DUREE_SESSION, httponly=True, secure=True, samesite="strict")
-        return {"ok": True}
+            if l["etat"] != "actif" and l["temporaire_jusqu_au"] and l["temporaire_jusqu_au"] <= maintenant():
+                raise Refus(403, "Mot de passe temporaire expiré : compte suspendu. Contactez l'administrateur sécurité.")
+            if l["etat"] != "actif":
+                raise Refus(403, "Compte suspendu : contactez l'administrateur sécurité")
+            ouvrir_session(c, l, reponse)
+            c.execute("UPDATE coffre.comptes SET derniere_connexion = %s WHERE id = %s", (maintenant(), l["id"]))
+        return {"ok": True, "doit_changer": l["temporaire_jusqu_au"] is not None}
 
     @app.post("/api/deconnexion")
     def deconnexion(request: Request, reponse: Response):
         with base.ouvrir() as c:
-            c.execute("DELETE FROM coffre.sessions WHERE jeton = ?",
-                      (hashlib.sha256(request.cookies.get("session", "").encode()).hexdigest(),))
-        reponse.delete_cookie("session")
+            c.execute("DELETE FROM coffre.sessions WHERE jeton = %s",
+                      (empreinte_jeton(request.cookies.get("session", "")),))
+        reponse.delete_cookie("session", secure=True, httponly=True, samesite="strict")
+        return {"ok": True}
+
+    @app.post("/api/moi/mot-de-passe")
+    def changer_mot_de_passe(corps: ChangementMotDePasse, request: Request, reponse: Response):
+        with base.ouvrir() as c:
+            a = acteur(c, request)
+            proteger_demo(a)
+            if not verifier_mot_de_passe(c, a["identifiant"], corps.ancien, a["empreinte"]):
+                raise Refus(403, "Mot de passe actuel incorrect")
+            if corps.nouveau == corps.ancien:
+                raise Refus(422, "Choisissez un mot de passe différent de l'actuel")
+            c.execute("UPDATE coffre.comptes SET empreinte = %s, temporaire_jusqu_au = NULL WHERE id = %s",
+                      (hacher(corps.nouveau), a["id"]))
+            c.execute("DELETE FROM coffre.sessions WHERE compte_id = %s", (a["id"],))
+            base.journaliser(c, maintenant(), a, "changement de mot de passe",
+                             moteur.Decision(True, "Mot de passe changé, autres sessions fermées"))
+            ouvrir_session(c, a, reponse)
         return {"ok": True}
 
     @app.get("/api/config")
-    def config():
-        return {"demo": demo, "cle_coffre": cles.publique, "regles": regles,
-                "duree_exception": duree_exception, "motifs_signalement": MOTIFS_SIGNALEMENT,
-                "reponses_signalement": REPONSES_SIGNALEMENT,
+    def config_publique():
+        return {"version": VERSION, "demo": demo, "hebergement": config.hebergement, "cle_coffre": cles.publique,
+                "regles": regles, "duree_exception": duree_exception, "durees_consentement": DUREES_CONSENTEMENT,
+                "motifs_signalement": MOTIFS_SIGNALEMENT, "reponses_signalement": REPONSES_SIGNALEMENT,
                 "mot_de_passe_demo": MOT_DE_PASSE if demo else None,
-                "comptes_demo": [{"identifiant": i, "role": r} for i, r, _, _ in COMPTES] if demo else [],
+                "comptes_demo": [{"identifiant": i, "role": r, "service": s, "nom": n} for i, r, s, n in COMPTES]
+                if demo else [],
                 "ia": modele.disponible(), "soustraitant": soustraitant.protection if soustraitant else None}
 
     @app.get("/api/moi")
     def moi(request: Request):
         with base.ouvrir() as c:
             a = acteur(c, request)
-        return {k: a[k] for k in ("identifiant", "role", "service", "nom")}
+        return {**{k: a[k] for k in ("identifiant", "role", "service", "nom", "temporaire_jusqu_au")},
+                "doit_changer": a["temporaire_jusqu_au"] is not None,
+                "compte_demo": demo and a["identifiant"] in COMPTES_DEMO}
+
+    @app.get("/api/session")
+    def session(request: Request):
+        """Comme /api/moi, mais répond toujours 200 : {"moi": null} si personne n'est connecté."""
+        try:
+            return {"moi": moi(request)}
+        except Refus as e:
+            if e.code == 401:
+                return {"moi": None, "raison": e.message}
+            raise
+
+    @app.get("/api/sante")
+    def sante():
+        with base.ouvrir() as c:
+            c.execute("SELECT 1")
+        return {"ok": True, "version": VERSION}
 
     # --- Dossiers ---
 
@@ -290,8 +406,12 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
             d = moteur.decider_collecte(regle, a, corps.champs, corps.consentement)
             if d.autorise and corps.regle_version != regle["version"]:
                 d = moteur.refus("La notice a changé : rechargez la page")
-            agent = c.execute("SELECT id FROM coffre.comptes WHERE role='agent' AND service=? ORDER BY id LIMIT 1",
-                              (corps.service,)).fetchone()
+            # L'agent le moins chargé du service reçoit le dossier.
+            agent = c.execute("""SELECT p.id FROM coffre.comptes p LEFT JOIN donnees.dossiers d
+                                 ON d.agent_id = p.id AND d.statut = %s
+                                 WHERE p.role = 'agent' AND p.service = %s AND p.etat = 'actif'
+                                 GROUP BY p.id ORDER BY count(d.id), p.id LIMIT 1""",
+                              (regle["statuts"][0], corps.service)).fetchone()
             if d.autorise and agent is None:
                 d = moteur.refus("Aucun agent disponible dans ce service")
             t = maintenant()
@@ -300,12 +420,12 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
             if d.autorise:
                 for v in corps.champs.values():
                     controler_valeur(v)
-                if c.execute("SELECT 1 FROM dossiers WHERE id = ?", (dossier["id"],)).fetchone():
+                if c.execute("SELECT 1 FROM donnees.dossiers WHERE id = %s", (dossier["id"],)).fetchone():
                     raise Refus(409, "Dossier déjà enregistré")
             trancher(c, a, "collecte", d, dossier, version=regle["version"], code=422)
-            c.execute("INSERT INTO dossiers VALUES(?,?,?,?,?,?,?,?,?)",
+            c.execute("INSERT INTO donnees.dossiers VALUES(%s, %s, %s, %s, %s, %s, %s, %s, %s)",
                       (dossier["id"], corps.service, dossier["pseudonyme"], regle["statuts"][0], agent["id"], t,
-                       t + regle["conservation_jours"] * 86400, regle["version"], int(corps.consentement)))
+                       t + regle["conservation_jours"] * 86400, regle["version"], corps.consentement))
             for champ, v in corps.champs.items():
                 ranger(c, dossier["id"], champ, v)
         return {"id": dossier["id"]}
@@ -313,19 +433,40 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
     @app.get("/api/dossiers")
     def lister(request: Request):
         """Métadonnées seulement : un agent voit des pseudonymes et des statuts, jamais d'identité."""
+        t = maintenant()
         with base.ouvrir() as c:
-            a = acteur(c, request)
+            a = acteur(c, request, "usager", "agent", "superviseur")
             if a["role"] == "usager":
-                p = pseudonymes(a)
-                lignes = c.execute(f"SELECT * FROM dossiers WHERE pseudonyme IN ({','.join('?' * len(p))})"
-                                   " ORDER BY cree_le DESC", p).fetchall()
+                lignes = c.execute("SELECT * FROM donnees.dossiers WHERE pseudonyme = ANY(%s) ORDER BY cree_le DESC",
+                                   (pseudonymes(a),)).fetchall()
             else:
                 # Moindre privilège : un agent ne voit même pas l'existence des dossiers des autres.
-                lignes = c.execute("""SELECT * FROM dossiers WHERE service = ? AND (? = 'superviseur' OR agent_id = ?)
-                                      ORDER BY cree_le DESC""", (a["service"], a["role"], a["id"])).fetchall()
-        return [{**{k: l[k] for k in ("id", "service", "pseudonyme", "statut", "cree_le", "expire_le")},
-                 "consentement": bool(l["consentement"]), "affecte": l["agent_id"] == a["id"],
-                 "expire": l["expire_le"] <= maintenant()} for l in lignes]
+                lignes = c.execute("""SELECT * FROM donnees.dossiers WHERE service = %s
+                                      AND (%s = 'superviseur' OR agent_id = %s) ORDER BY cree_le DESC""",
+                                   (a["service"], a["role"], a["id"])).fetchall()
+            ids = [l["id"] for l in lignes]
+            activite = {l["dossier_id"]: l for l in c.execute(
+                """SELECT dossier_id,
+                     count(*) FILTER (WHERE action = 'lecture' AND decision = 'autorisé'
+                                      AND NOT (role = 'usager' AND acteur = %s)) AS lectures,
+                     count(*) FILTER (WHERE decision = 'refusé' AND NOT (role = 'usager' AND acteur = %s)) AS tentatives,
+                     max(date) FILTER (WHERE NOT (role = 'usager' AND acteur = %s)) AS activite
+                   FROM coffre.journal WHERE dossier_id = ANY(%s) GROUP BY dossier_id""",
+                (a["identifiant"], a["identifiant"], a["identifiant"], ids))}
+            demandes = {}
+            for e in c.execute("""SELECT DISTINCT ON (dossier_id, finalite) dossier_id, finalite, etat, expire_le, valideur
+                                  FROM coffre.exceptions WHERE dossier_id = ANY(%s) AND (%s OR agent_id = %s)
+                                  ORDER BY dossier_id, finalite, id DESC""",
+                               (ids, a["role"] != "agent", a["id"])):
+                actif = e["etat"] == "acceptée" and (e["expire_le"] or 0) > t
+                demandes.setdefault(e["dossier_id"], []).append(
+                    {"finalite": e["finalite"], "etat": "expirée" if e["etat"] == "acceptée" and not actif else e["etat"],
+                     "expire_le": e["expire_le"], "valideur": e["valideur"]})
+        vides = {"lectures": 0, "tentatives": 0, "activite": None}
+        return [{**{k: l[k] for k in ("id", "service", "pseudonyme", "statut", "cree_le", "expire_le", "consentement")},
+                 "affecte": l["agent_id"] == a["id"], "expire": l["expire_le"] <= t,
+                 **{k: activite.get(l["id"], vides)[k] for k in vides},
+                 "demandes": demandes.get(l["id"], [])} for l in lignes]
 
     @app.post("/api/dossiers/{dossier_id}/lecture")
     def lire(dossier_id: str, corps: Lecture, request: Request):
@@ -337,16 +478,17 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
             elif a["role"] == "usager":
                 d = moteur.Decision(True, "Consultation par l'usager", tuple(regle["champs"]))
             else:
-                auto = c.execute("""SELECT expire_le FROM coffre.exceptions WHERE dossier_id=? AND agent_id=?
-                                    AND finalite=? AND etat='acceptée' AND expire_le>? ORDER BY expire_le DESC""",
+                auto = c.execute("""SELECT expire_le FROM coffre.exceptions WHERE dossier_id = %s AND agent_id = %s
+                                    AND finalite = %s AND etat = 'acceptée' AND expire_le > %s
+                                    ORDER BY expire_le DESC LIMIT 1""",
                                  (dossier_id, a["id"], corps.finalite, t)).fetchone()
                 d = moteur.decider_lecture(regle, a, dossier, corps.finalite, t, auto)
                 if d.autorise and regle["finalites"][corps.finalite]["exceptionnel"]:
                     fin = auto["expire_le"]
             valeurs = {}
             if d.autorise:
-                for l in c.execute("""SELECT v.champ, v.iv, v.chiffre, k.enveloppe FROM valeurs v
-                                      JOIN coffre.cles k USING(dossier_id, champ) WHERE dossier_id = ?""", (dossier_id,)):
+                for l in c.execute("""SELECT v.champ, v.iv, v.chiffre, k.enveloppe FROM donnees.valeurs v
+                                      JOIN coffre.cles k USING (dossier_id, champ) WHERE dossier_id = %s""", (dossier_id,)):
                     if l["champ"] in d.champs:
                         try:
                             cle = cles.reenvelopper(l["enveloppe"], corps.cle_publique)
@@ -369,11 +511,10 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
                 motif = d.motif
             if champ not in regle["champs"]:
                 trancher(c, a, "correction", moteur.refus("Champ non prévu par la règle"), dossier, code=422)
-            if not verifier_mot_de_passe(a["identifiant"], corps.mot_de_passe, a["empreinte"]):
+            if not verifier_mot_de_passe(c, a["identifiant"], corps.mot_de_passe, a["empreinte"]):
                 trancher(c, a, "correction", moteur.refus("Identité non confirmée"), dossier)
             controler_valeur(corps.valeur)
-            trancher(c, a, "correction", moteur.Decision(True, motif, (champ,)), dossier,
-                     version=regle["version"])
+            trancher(c, a, "correction", moteur.Decision(True, motif, (champ,)), dossier, version=regle["version"])
             ranger(c, dossier_id, champ, corps.valeur)
         return {"ok": True}
 
@@ -384,7 +525,7 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
             regle = regles[dossier["service"]]
             d = moteur.decider_statut(regle, a, dossier, corps.statut, maintenant())
             trancher(c, a, "changement de statut", d, dossier, version=regle["version"])
-            c.execute("UPDATE dossiers SET statut = ? WHERE id = ?", (corps.statut, dossier_id))
+            c.execute("UPDATE donnees.dossiers SET statut = %s WHERE id = %s", (corps.statut, dossier_id))
         return {"ok": True}
 
     @app.post("/api/dossiers/{dossier_id}/retrait-consentement")
@@ -395,7 +536,7 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
             if regles[dossier["service"]]["base_juridique"]["type"] != "consentement":
                 raise Refus(409, "Ce traitement ne repose pas sur le consentement")
             trancher(c, a, "retrait du consentement", moteur.Decision(True, "Accès des agents coupés"), dossier)
-            c.execute("UPDATE dossiers SET consentement = 0 WHERE id = ?", (dossier_id,))
+            c.execute("UPDATE donnees.dossiers SET consentement = FALSE WHERE id = %s", (dossier_id,))
         return {"ok": True}
 
     @app.delete("/api/dossiers/{dossier_id}")
@@ -415,7 +556,7 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
             a, dossier = acteur(c, request), trouver(c, dossier_id)
             regle, t = regles[dossier["service"]], maintenant()
             exiger_proprietaire(c, a, dossier, "partage")
-            autre = c.execute("SELECT * FROM coffre.comptes WHERE identifiant = ? AND role = 'usager'",
+            autre = c.execute("SELECT * FROM coffre.comptes WHERE identifiant = %s AND role = 'usager' AND etat = 'actif'",
                               (corps.identifiant,)).fetchone()
             if autre is None or autre["id"] == a["id"]:
                 raise Refus(422, "Indiquez l'identifiant d'un autre usager")
@@ -424,9 +565,10 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
                 droit = "lecture et correction" if corps.modifier else "lecture"
                 d = moteur.Decision(True, f"{d.motif} à {autre['identifiant']} : {droit}", d.champs)
             trancher(c, a, "partage", d, dossier, version=regle["version"], code=422)
-            c.execute("""INSERT OR REPLACE INTO coffre.partages(dossier_id, proprietaire_id, beneficiaire_id, champs,
-                         modifier, expire_le) VALUES(?,?,?,?,?,?)""",
-                      (dossier_id, a["id"], autre["id"], ",".join(d.champs), int(corps.modifier), t + corps.jours * 86400))
+            c.execute("""INSERT INTO coffre.partages(dossier_id, proprietaire_id, beneficiaire_id, champs, modifier, expire_le)
+                         VALUES(%s, %s, %s, %s, %s, %s) ON CONFLICT (dossier_id, beneficiaire_id) DO UPDATE SET
+                         champs = EXCLUDED.champs, modifier = EXCLUDED.modifier, expire_le = EXCLUDED.expire_le""",
+                      (dossier_id, a["id"], autre["id"], ",".join(d.champs), corps.modifier, t + corps.jours * 86400))
         return {"ok": True}
 
     @app.get("/api/partages")
@@ -434,16 +576,17 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
         """Ce que j'ai ouvert aux autres, et ce que les autres m'ont ouvert."""
         with base.ouvrir() as c:
             a = acteur(c, request, "usager")
-            lignes = [dict(l) for l in c.execute("""SELECT s.*, d.service, d.statut, p.identifiant AS proprietaire,
-                b.identifiant AS beneficiaire FROM coffre.partages s JOIN dossiers d ON d.id = s.dossier_id
+            lignes = c.execute("""SELECT s.*, d.service, d.statut, p.identifiant AS proprietaire,
+                b.identifiant AS beneficiaire FROM coffre.partages s JOIN donnees.dossiers d ON d.id = s.dossier_id
                 JOIN coffre.comptes p ON p.id = s.proprietaire_id JOIN coffre.comptes b ON b.id = s.beneficiaire_id
-                WHERE (s.proprietaire_id = ? OR s.beneficiaire_id = ?) AND s.expire_le > ?""",
-                (a["id"], a["id"], maintenant()))]
+                WHERE (s.proprietaire_id = %s OR s.beneficiaire_id = %s) AND s.expire_le > %s ORDER BY s.id DESC""",
+                               (a["id"], a["id"], maintenant())).fetchall()
         r = {"donnes": [], "recus": []}
         for l in lignes:
             r["donnes" if l["proprietaire_id"] == a["id"] else "recus"].append(
-                {**{k: l[k] for k in ("id", "dossier_id", "service", "statut", "proprietaire", "beneficiaire", "expire_le")},
-                 "champs": l["champs"].split(","), "modifier": bool(l["modifier"])})
+                {**{k: l[k] for k in ("id", "dossier_id", "service", "statut", "proprietaire", "beneficiaire", "expire_le",
+                                      "modifier")},
+                 "champs": l["champs"].split(",")})
         return r
 
     @app.delete("/api/partages/{partage_id}")
@@ -451,13 +594,13 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
         with base.ouvrir() as c:
             a = acteur(c, request, "usager")
             l = c.execute("""SELECT s.dossier_id, b.identifiant FROM coffre.partages s JOIN coffre.comptes b
-                             ON b.id = s.beneficiaire_id WHERE s.id = ? AND s.proprietaire_id = ?""",
+                             ON b.id = s.beneficiaire_id WHERE s.id = %s AND s.proprietaire_id = %s""",
                           (partage_id, a["id"])).fetchone()
             if l is None:
                 raise Refus(404, "Partage introuvable")
             trancher(c, a, "fin de partage", moteur.Decision(True, f"Accès retiré à {l['identifiant']}"),
                      trouver(c, l["dossier_id"]))
-            c.execute("DELETE FROM coffre.partages WHERE id = ?", (partage_id,))
+            c.execute("DELETE FROM coffre.partages WHERE id = %s", (partage_id,))
         return {"ok": True}
 
     # --- Signalements : l'usager conteste un accès, le superviseur doit répondre ---
@@ -465,41 +608,43 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
     @app.get("/api/signalements")
     def lister_signalements(request: Request):
         with base.ouvrir() as c:
-            a = acteur(c, request, "usager", "superviseur")
-            lignes = [dict(l) for l in c.execute("""SELECT s.*, j.acteur, j.date, j.action, j.decision, j.pseudonyme
-                FROM coffre.signalements s JOIN coffre.journal j ON j.id = s.journal_id ORDER BY s.id DESC""")]
-        p = set(pseudonymes(a)) if a["role"] == "usager" else ()
-        return [l for l in lignes if (l["pseudonyme"] in p if a["role"] == "usager" else l["service"] == a["service"])]
+            a = acteur(c, request, "usager", "superviseur", "ssi")
+            lignes = c.execute("""SELECT s.*, j.acteur, j.date, j.action, j.decision, j.pseudonyme
+                FROM coffre.signalements s JOIN coffre.journal j ON j.id = s.journal_id ORDER BY s.id DESC""").fetchall()
+        if a["role"] == "usager":
+            p = set(pseudonymes(a))
+            return [l for l in lignes if l["pseudonyme"] in p]
+        return [l for l in lignes if a["role"] == "ssi" or l["service"] == a["service"]]
 
     @app.post("/api/signalements", status_code=201)
     def signaler(corps: Signalement, request: Request):
         with base.ouvrir() as c:
             a = acteur(c, request, "usager")
-            l = c.execute("SELECT * FROM coffre.journal WHERE id = ?", (corps.journal_id,)).fetchone()
+            l = c.execute("SELECT * FROM coffre.journal WHERE id = %s", (corps.journal_id,)).fetchone()
             if l is None or l["dossier_id"] is None or l["pseudonyme"] not in pseudonymes(a):
                 raise Refus(404, "Ligne de journal introuvable")
             if l["role"] == "usager" or corps.motif not in MOTIFS_SIGNALEMENT:
                 raise Refus(422, "Signalement non recevable")
             dossier = trouver(c, l["dossier_id"])
-            if c.execute("SELECT 1 FROM coffre.signalements WHERE journal_id = ?", (l["id"],)).fetchone():
+            if c.execute("SELECT 1 FROM coffre.signalements WHERE journal_id = %s", (l["id"],)).fetchone():
                 raise Refus(409, "Accès déjà signalé")
             trancher(c, a, "signalement", moteur.Decision(True, f"Ligne {l['id']} contestée : {corps.motif}"), dossier)
-            c.execute("INSERT INTO coffre.signalements(journal_id, dossier_id, service, motif, cree_le) VALUES(?,?,?,?,?)",
-                      (l["id"], dossier["id"], dossier["service"], corps.motif, maintenant()))
+            c.execute("""INSERT INTO coffre.signalements(journal_id, dossier_id, service, motif, cree_le)
+                         VALUES(%s, %s, %s, %s, %s)""", (l["id"], dossier["id"], dossier["service"], corps.motif, maintenant()))
         return {"ok": True}
 
     @app.post("/api/signalements/{signalement_id}/reponse")
     def repondre(signalement_id: int, corps: Reponse, request: Request):
         with base.ouvrir() as c:
             a = acteur(c, request, "superviseur")
-            s = c.execute("SELECT * FROM coffre.signalements WHERE id = ? AND service = ?",
+            s = c.execute("SELECT * FROM coffre.signalements WHERE id = %s AND service = %s",
                           (signalement_id, a["service"])).fetchone()
             if s is None:
                 raise Refus(404, "Signalement introuvable")
             if s["reponse"] or corps.reponse not in REPONSES_SIGNALEMENT:
                 raise Refus(409, "Réponse déjà donnée ou non prévue")
             trancher(c, a, "réponse à un signalement", moteur.Decision(True, corps.reponse), trouver(c, s["dossier_id"]))
-            c.execute("UPDATE coffre.signalements SET reponse = ?, repondu_le = ? WHERE id = ?",
+            c.execute("UPDATE coffre.signalements SET reponse = %s, repondu_le = %s WHERE id = %s",
                       (corps.reponse, maintenant(), signalement_id))
         return {"ok": True}
 
@@ -514,14 +659,17 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
     def apercu(request: Request):
         with base.ouvrir() as c:
             a = acteur(c, request, "superviseur")
-            return {"lot": preparer_lot(c, a["service"]), "protection": soustraitant.protection if soustraitant else None}
+            envois = c.execute("""SELECT envoye_le, protection, empreinte FROM coffre.lots WHERE service = %s
+                                  ORDER BY id DESC LIMIT 5""", (a["service"],)).fetchall()
+            return {"lot": preparer_lot(c, a["service"]), "protection": soustraitant.protection if soustraitant else None,
+                    "envois": envois}
 
     @app.post("/api/sous-traitance")
     def envoyer(request: Request):
         with base.ouvrir() as c:
             a = acteur(c, request, "superviseur")
             if soustraitant is None:
-                raise Refus(409, "Aucun sous-traitant configuré (option --sous-traitant)")
+                raise Refus(409, "Aucun sous-traitant configuré")
             regle, lot = regles[a["service"]], preparer_lot(c, a["service"])
             champs = tuple(regle["sous_traitance"]["champs"])
             trancher(c, a, ENVOI, moteur.Decision(
@@ -533,6 +681,10 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
             raise Refus(502, f"Sous-traitant injoignable ou refusé : {e}") from None
         if statut != 200:
             raise Refus(502, f"Lot refusé par le sous-traitant ({statut})")
+        with base.ouvrir() as c:
+            c.execute("INSERT INTO coffre.lots(service, envoye_le, protection, empreinte) VALUES(%s, %s, %s, %s)",
+                      (a["service"], maintenant(), soustraitant.protection,
+                       hashlib.sha256(json.dumps(lot, sort_keys=True).encode()).hexdigest()))
         return {"lot": lot, "reponse": r, "protection": soustraitant.protection,
                 "trame": soustraitant.trames[0] if demo and soustraitant.trames else None}
 
@@ -575,22 +727,25 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
         def executer(outil):
             with base.ouvrir() as c:
                 def compter(sql, *valeurs):
-                    return {l[0]: l[1] for l in c.execute(sql, valeurs)}
+                    return {l["cle"]: l["n"] for l in c.execute(sql, valeurs)}
                 if outil == "statistiques":
                     return preparer_lot(c, service)["tableaux"]
                 if outil == "activite":
-                    return compter("SELECT 'opérations de ' || action || CASE decision WHEN 'refusé' THEN ' bloquées' ELSE ' réalisées' END, COUNT(*) FROM coffre.journal WHERE service = ? GROUP BY 1",
-                                   service)
+                    return compter("""SELECT 'opérations de ' || action || CASE decision WHEN 'refusé' THEN ' bloquées'
+                                      ELSE ' réalisées' END AS cle, count(*) AS n FROM coffre.journal
+                                      WHERE service = %s GROUP BY 1""", service)
                 if outil == "echeances":
                     return {"dossiers_echus_a_purger": c.execute(
-                        "SELECT COUNT(*) FROM dossiers WHERE service=? AND expire_le<=?", (service, t)).fetchone()[0],
+                        "SELECT count(*) AS n FROM donnees.dossiers WHERE service = %s AND expire_le <= %s",
+                        (service, t)).fetchone()["n"],
                         "echeance_sous_30_jours": c.execute(
-                        "SELECT COUNT(*) FROM dossiers WHERE service=? AND expire_le>? AND expire_le<=?",
-                        (service, t, t + 30 * 86400)).fetchone()[0]}
+                        "SELECT count(*) AS n FROM donnees.dossiers WHERE service = %s AND expire_le > %s AND expire_le <= %s",
+                        (service, t, t + 30 * 86400)).fetchone()["n"]}
                 return {"partages_actifs": c.execute(
-                    "SELECT COUNT(*) FROM coffre.partages s JOIN dossiers d ON d.id=s.dossier_id WHERE d.service=? AND s.expire_le>?",
-                    (service, t)).fetchone()[0],
-                    "acces_exceptionnels": compter("SELECT etat, COUNT(*) FROM coffre.exceptions WHERE service=? GROUP BY 1", service)}
+                    """SELECT count(*) AS n FROM coffre.partages s JOIN donnees.dossiers d ON d.id = s.dossier_id
+                       WHERE d.service = %s AND s.expire_le > %s""", (service, t)).fetchone()["n"],
+                    "acces_exceptionnels": compter(
+                        "SELECT etat AS cle, count(*) AS n FROM coffre.exceptions WHERE service = %s GROUP BY 1", service)}
 
         question = ia.pseudonymiser(modele, corps.texte)["texte"]
         r = ia.rapport(modele, question, executer)
@@ -610,7 +765,7 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
             noter_ia(c, a, "audit de minimisation", r)
         return r
 
-    # --- Accès exceptionnels : demandés par l'un, validés par l'autre, limités dans le temps ---
+    # --- Accès exceptionnels : demandés par l'agent, accordés par un superviseur ou par la personne concernée ---
 
     @app.post("/api/exceptions", status_code=201)
     def demander(corps: DemandeException, request: Request):
@@ -619,67 +774,133 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
         # L'agent IA masque noms et numéros avant l'enregistrement : le journal n'en contient pas.
         masque = ia.pseudonymiser(modele, corps.justification)
         with base.ouvrir() as c:
-            a, dossier = acteur(c, request), trouver(c, corps.dossier_id)
+            a, dossier = acteur(c, request, "agent"), trouver(c, corps.dossier_id)
             regle = regles[dossier["service"]]
             d = moteur.decider_demande_exception(regle, a, dossier, corps.finalite, maintenant())
-            if d.autorise and c.execute("SELECT 1 FROM coffre.exceptions WHERE dossier_id=? AND agent_id=? AND "
-                                        "finalite=? AND etat='en attente'",
+            if d.autorise and c.execute("""SELECT 1 FROM coffre.exceptions WHERE dossier_id = %s AND agent_id = %s
+                                           AND finalite = %s AND etat = 'en attente'""",
                                         (corps.dossier_id, a["id"], corps.finalite)).fetchone():
                 raise Refus(409, "Une demande est déjà en attente")
             trancher(c, a, "demande d'accès exceptionnel", d, dossier, corps.finalite, regle["version"])
-            c.execute("""INSERT INTO coffre.exceptions(dossier_id, service, agent_id, finalite, justification, demande_le)
-                         VALUES(?,?,?,?,?,?)""", (corps.dossier_id, dossier["service"], a["id"], corps.finalite,
-                                                  masque["texte"], maintenant()))
+            c.execute("""INSERT INTO coffre.exceptions(dossier_id, service, agent_id, finalite, justification, demande_le,
+                         valideur) VALUES(%s, %s, %s, %s, %s, %s, %s)""",
+                      (corps.dossier_id, dossier["service"], a["id"], corps.finalite, masque["texte"], maintenant(),
+                       regle["finalites"][corps.finalite]["validation"]))
             if masque["masques"]:
                 noter_ia(c, a, "pseudonymisation", masque)
-        return {"ok": True, "justification": masque["texte"], "masques": masque["masques"]}
+        return {"ok": True, "justification": masque["texte"], "masques": masque["masques"],
+                "valideur": regle["finalites"][corps.finalite]["validation"]}
 
     @app.get("/api/exceptions")
     def lister_exceptions(request: Request):
+        """Agent : ses demandes. Superviseur : celles de son service. Usager : celles qui visent ses dossiers."""
+        t = maintenant()
         with base.ouvrir() as c:
-            a = acteur(c, request, "agent", "superviseur")
-            return [dict(l) for l in c.execute("""SELECT e.*, p.nom AS agent, d.pseudonyme FROM coffre.exceptions e
-                JOIN coffre.comptes p ON p.id = e.agent_id JOIN dossiers d ON d.id = e.dossier_id
-                WHERE e.service = ? AND (? = 'superviseur' OR e.agent_id = ?) ORDER BY e.id DESC LIMIT 50""",
-                (a["service"], a["role"], a["id"]))]
+            a = acteur(c, request, "agent", "superviseur", "usager")
+            if a["role"] == "usager":
+                lignes = c.execute("""SELECT e.*, p.nom AS agent, d.pseudonyme FROM coffre.exceptions e
+                    JOIN coffre.comptes p ON p.id = e.agent_id JOIN donnees.dossiers d ON d.id = e.dossier_id
+                    WHERE d.pseudonyme = ANY(%s) ORDER BY e.id DESC LIMIT 50""", (pseudonymes(a),)).fetchall()
+            else:
+                lignes = c.execute("""SELECT e.*, p.nom AS agent, d.pseudonyme FROM coffre.exceptions e
+                    JOIN coffre.comptes p ON p.id = e.agent_id JOIN donnees.dossiers d ON d.id = e.dossier_id
+                    WHERE e.service = %s AND (%s = 'superviseur' OR e.agent_id = %s) ORDER BY e.id DESC LIMIT 50""",
+                                   (a["service"], a["role"], a["id"])).fetchall()
+        for l in lignes:
+            f = regles[l["service"]]["finalites"][l["finalite"]]
+            l["finalite_libelle"], l["champs"] = f["libelle"], f["champs"]
+            l["en_cours"] = l["etat"] == "acceptée" and (l["expire_le"] or 0) > t
+            if l["etat"] == "acceptée" and not l["en_cours"]:
+                l["etat"] = "expirée"
+        return lignes
 
     @app.post("/api/exceptions/{demande_id}/decision")
     def decider_exception(demande_id: int, corps: DecisionException, request: Request):
         with base.ouvrir() as c:
             a = acteur(c, request)
-            e = c.execute("SELECT * FROM coffre.exceptions WHERE id = ?", (demande_id,)).fetchone()
+            e = c.execute("SELECT * FROM coffre.exceptions WHERE id = %s FOR UPDATE", (demande_id,)).fetchone()
             if e is None:
                 raise Refus(404, "Demande introuvable")
-            dossier = trouver(c, e["dossier_id"])
-            d = moteur.decider_validation(a, dict(e))
+            dossier, regle = trouver(c, e["dossier_id"]), regles[e["service"]]
+            if e["valideur"] == "usager":
+                d, action = moteur.decider_consentement(proprietaire(a, dossier), e), "consentement à un accès"
+                if d.autorise and corps.accepter and corps.minutes not in DUREES_CONSENTEMENT:
+                    raise Refus(422, "Durée : 5, 15 ou 60 minutes")
+                secondes, qui = (corps.minutes or 0) * 60, "la personne concernée"
+            else:
+                d, action = moteur.decider_validation(a, e), "validation d'accès exceptionnel"
+                secondes, qui = duree_exception, "le superviseur"
             if d.autorise and e["etat"] != "en attente":
                 raise Refus(409, "Demande déjà traitée")
             if d.autorise:
-                champs = tuple(regles[e["service"]]["finalites"][e["finalite"]]["champs"])
-                d = (moteur.Decision(True, f"Accès ouvert {duree_exception} s. Justification : {e['justification']}", champs)
-                     if corps.accepter else moteur.Decision(True, "Demande rejetée par le superviseur"))
-            trancher(c, a, "validation d'accès exceptionnel", d, dossier, e["finalite"])
-            c.execute("UPDATE coffre.exceptions SET etat = ?, expire_le = ? WHERE id = ?",
-                      ("acceptée", maintenant() + duree_exception, demande_id) if corps.accepter
-                      else ("rejetée", None, demande_id))
+                champs = tuple(regle["finalites"][e["finalite"]]["champs"])
+                d = (moteur.Decision(True, f"Accès ouvert {duree_lisible(secondes)}. Justification : {e['justification']}",
+                                     champs)
+                     if corps.accepter else moteur.Decision(True, f"Demande refusée par {qui}"))
+            trancher(c, a, action, d, dossier, e["finalite"], regle["version"])
+            t = maintenant()
+            c.execute("UPDATE coffre.exceptions SET etat = %s, expire_le = %s, decide_le = %s WHERE id = %s",
+                      ("acceptée", t + secondes, t, demande_id) if corps.accepter else ("rejetée", None, t, demande_id))
+        return {"ok": True}
+
+    @app.post("/api/exceptions/{demande_id}/revocation")
+    def revoquer(demande_id: int, request: Request):
+        """La personne concernée, ou le superviseur du service, referme un accès avant son terme."""
+        with base.ouvrir() as c:
+            a = acteur(c, request, "usager", "superviseur")
+            e = c.execute("SELECT * FROM coffre.exceptions WHERE id = %s FOR UPDATE", (demande_id,)).fetchone()
+            if e is None:
+                raise Refus(404, "Demande introuvable")
+            dossier = trouver(c, e["dossier_id"])
+            permis = proprietaire(a, dossier) if a["role"] == "usager" else a["service"] == e["service"]
+            if not permis:
+                trancher(c, a, "révocation d'un accès", moteur.refus("Accès qui ne vous concerne pas"), dossier)
+            if e["etat"] != "acceptée" or (e["expire_le"] or 0) <= maintenant():
+                raise Refus(409, "Aucun accès en cours à refermer")
+            trancher(c, a, "révocation d'un accès", moteur.Decision(True, "Accès refermé avant son terme"),
+                     dossier, e["finalite"], regles[e["service"]]["version"])
+            c.execute("UPDATE coffre.exceptions SET etat = 'révoquée', expire_le = %s WHERE id = %s",
+                      (maintenant(), demande_id))
         return {"ok": True}
 
     @app.post("/api/purge")
     def purger(request: Request):
         with base.ouvrir() as c:
             a = acteur(c, request, "superviseur")
-            lignes = [dict(l) for l in c.execute("SELECT * FROM dossiers WHERE service = ? AND expire_le <= ?",
-                                                 (a["service"], maintenant()))]
+            lignes = c.execute("SELECT * FROM donnees.dossiers WHERE service = %s AND expire_le <= %s",
+                               (a["service"], maintenant())).fetchall()
             for dossier in lignes:
                 trancher(c, a, "purge", moteur.Decision(True, "Durée de conservation dépassée"), dossier)
                 detruire(c, dossier["id"])
         return {"supprimes": len(lignes)}
 
+    @app.get("/api/taches/quotidiennes")
+    def taches(request: Request):
+        """Appelée chaque nuit par le planificateur de l'hébergeur (en-tête Authorization: Bearer CRON_SECRET)."""
+        attendu = config.secret_taches
+        recu = request.headers.get("authorization", "")
+        if not attendu or not secrets.compare_digest(recu.encode(), f"Bearer {attendu}".encode()):
+            raise Refus(401, "Tâche réservée au planificateur")
+        with base.ouvrir() as c:
+            regulariser(c)
+            echus = c.execute("SELECT * FROM donnees.dossiers WHERE expire_le <= %s", (maintenant(),)).fetchall()
+            for dossier in echus:
+                base.journaliser(c, maintenant(), SYSTEME, "purge", moteur.Decision(
+                    True, "Durée de conservation dépassée : données et clés détruites"), dossier)
+                detruire(c, dossier["id"])
+            c.execute("DELETE FROM coffre.sessions WHERE expire_le <= %s", (maintenant(),))
+        return {"purges": len(echus)}
+
     # --- « Qui a vu mes données ? » ---
+
+    def masquer_usagers(lignes):
+        """Pour le personnel, un usager n'a pas de nom : seulement le pseudonyme de son dossier.
+        Sinon, l'identifiant de connexion lierait le pseudonyme à la personne."""
+        return [{**l, "acteur": "Usager"} if l["role"] == "usager" else l for l in lignes]
 
     def visibles(c, a):
         lignes, tete = base.lire_journal(c)
-        integrite = cles.verifier_journal(lignes, tete)
+        integrite = cles.verifier_journal(lignes, tete)  # sur la chaîne brute, avant tout filtrage
         if a["role"] == "usager":
             p = set(pseudonymes(a))
             depuis = {}  # premier dépôt dans chaque service : les envois suivants concernent aussi l'usager
@@ -688,49 +909,123 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
                     depuis.setdefault(l["service"], l["id"])
             return [l for l in lignes if l["pseudonyme"] in p
                     or (l["action"] == ENVOI and l["id"] > depuis.get(l["service"], len(lignes)))], integrite
-        return [l for l in lignes if l["service"] == a["service"]], integrite
+        if a["role"] == "agent":
+            return [l for l in lignes if l["role"] == "agent" and l["acteur"] == (a["nom"] or a["identifiant"])], integrite
+        if a["role"] == "ssi":
+            return masquer_usagers(lignes), integrite
+        # Le superviseur ne voit pas les consultations des usagers sur leurs propres données.
+        return masquer_usagers([l for l in lignes if l["service"] == a["service"]
+                                and not (l["role"] == "usager" and l["action"] == "lecture")]), integrite
 
     @app.get("/api/journal")
     def journal(request: Request):
-        """L'usager voit ses lignes, le superviseur celles de son service. L'intégrité porte sur le tout."""
+        """L'usager voit ses lignes, l'agent ses actions, le superviseur son service, la sécurité tout.
+        L'intégrité porte toujours sur la chaîne entière."""
         with base.ouvrir() as c:
-            a = acteur(c, request, "usager", "superviseur")
+            a = acteur(c, request)
             lignes, integrite = visibles(c, a)
-        return {"integrite": integrite, "entrees": [
+        return {"integrite": integrite, "total": len(lignes), "entrees": [
             {**{k: v for k, v in l.items() if k != "sceau"},
              "vous": a["role"] == l["role"] == "usager" and l["acteur"] == a["identifiant"]}
-            for l in reversed(lignes[-200:])]}
+            for l in reversed(lignes[-400:])]}
 
-    # --- Attaques simulées (mode démonstration uniquement) ---
+    # --- Sécurité (SSI) : comptes, alertes, intégrité ; jamais le contenu des dossiers ---
+
+    @app.get("/api/ssi/comptes")
+    def ssi_comptes(request: Request):
+        with base.ouvrir() as c:
+            acteur(c, request, "ssi")
+            regulariser(c)
+            return c.execute("""SELECT id, identifiant, role, service, nom, etat, temporaire_jusqu_au, cree_le,
+                                derniere_connexion FROM coffre.comptes ORDER BY
+                                CASE role WHEN 'ssi' THEN 0 WHEN 'superviseur' THEN 1 WHEN 'agent' THEN 2 ELSE 3 END,
+                                identifiant""").fetchall()
+
+    def compte_cible(c, compte_id, a):
+        l = c.execute("SELECT * FROM coffre.comptes WHERE id = %s FOR UPDATE", (compte_id,)).fetchone()
+        if l is None:
+            raise Refus(404, "Compte introuvable")
+        if l["id"] == a["id"]:
+            raise Refus(409, "On ne gère pas son propre compte depuis cet écran")
+        proteger_demo(l)
+        return dict(l)
+
+    @app.post("/api/ssi/comptes/{compte_id}/suspension")
+    def ssi_suspendre(compte_id: int, corps: Suspension, request: Request):
+        with base.ouvrir() as c:
+            a = acteur(c, request, "ssi")
+            l = compte_cible(c, compte_id, a)
+            if corps.suspendre:
+                if l["etat"] == "suspendu":
+                    raise Refus(409, "Compte déjà suspendu")
+                suspendre(c, l, "décision de l'administrateur sécurité", a)
+            else:
+                if l["etat"] == "actif":
+                    raise Refus(409, "Compte déjà actif")
+                if l["temporaire_jusqu_au"] and l["temporaire_jusqu_au"] <= maintenant():
+                    raise Refus(409, "Mot de passe temporaire expiré : réinitialisez-le pour réactiver le compte")
+                c.execute("UPDATE coffre.comptes SET etat = 'actif' WHERE id = %s", (l["id"],))
+                base.journaliser(c, maintenant(), a, "réactivation de compte", moteur.Decision(
+                    True, f"Compte {l['identifiant']} réactivé ; les accès précédents ne sont pas rétablis"))
+        return {"ok": True}
+
+    @app.post("/api/ssi/comptes/{compte_id}/reinitialisation")
+    def ssi_reinitialiser(compte_id: int, request: Request):
+        """Mot de passe temporaire, montré une seule fois, valable 24 h ; le compte est réactivé."""
+        temporaire = "-".join(secrets.token_hex(3) for _ in range(4))
+        with base.ouvrir() as c:
+            a = acteur(c, request, "ssi")
+            l = compte_cible(c, compte_id, a)
+            jusqu_au = maintenant() + DUREE_TEMPORAIRE
+            c.execute("""UPDATE coffre.comptes SET empreinte = %s, temporaire_jusqu_au = %s, etat = 'actif'
+                         WHERE id = %s""", (hacher(temporaire), jusqu_au, l["id"]))
+            c.execute("DELETE FROM coffre.sessions WHERE compte_id = %s", (l["id"],))
+            base.journaliser(c, maintenant(), a, "réinitialisation du mot de passe", moteur.Decision(
+                True, f"Compte {l['identifiant']} : mot de passe temporaire valable 24 h, sessions fermées"))
+        return {"identifiant": l["identifiant"], "mot_de_passe": temporaire, "jusqu_au": jusqu_au}
+
+    @app.get("/api/ssi/apercu")
+    def ssi_apercu(request: Request):
+        t = maintenant()
+        with base.ouvrir() as c:
+            acteur(c, request, "ssi")
+            regulariser(c)
+            lignes, tete = base.lire_journal(c)
+            comptes = c.execute("""SELECT role, etat, count(*) AS n FROM coffre.comptes GROUP BY role, etat""").fetchall()
+            signalements = c.execute("""SELECT count(*) FILTER (WHERE reponse IS NULL) AS ouverts, count(*) AS total
+                                        FROM coffre.signalements""").fetchone()
+            temporaires = c.execute("""SELECT count(*) AS n FROM coffre.comptes WHERE temporaire_jusqu_au IS NOT NULL
+                                       AND etat = 'actif'""").fetchone()["n"]
+        refus = [l for l in lignes if l["decision"] == "refusé"]
+        return {"integrite": cles.verifier_journal(lignes, tete), "comptes": comptes, "signalements": signalements,
+                "temporaires": temporaires, "refus_7_jours": sum(1 for l in refus if l["date"] > t - 7 * 86400),
+                "alertes": [{k: v for k, v in l.items() if k != "sceau"} for l in masquer_usagers(refus[-30:])[::-1]]}
+
+    # --- Attaques simulées et remise à zéro (mode démonstration uniquement) ---
 
     if demo:
         @app.post("/api/demo/vol-base")
         def voler(corps: Recherche):
-            """Ce qu'obtient un voleur du fichier donnees.db : on copie le vrai fichier et on le fouille."""
-            with tempfile.TemporaryDirectory() as tmp:
-                copie = Path(tmp) / "volee.db"
-                with base.ouvrir():  # personne n'écrit pendant la copie
-                    shutil.copyfile(base.chemin, copie)
-                octets = copie.read_bytes()
-                with closing(sqlite3.connect(copie)) as c:
-                    c.row_factory = sqlite3.Row
-                    lignes = [dict(l) for l in c.execute(
-                        "SELECT d.pseudonyme, v.champ, v.chiffre FROM valeurs v JOIN dossiers d "
-                        "ON d.id = v.dossier_id ORDER BY d.cree_le DESC LIMIT 6")]
+            """Ce qu'obtient un voleur de la base : toutes les tables copiées telles quelles, puis fouillées."""
+            with base.ouvrir() as c:
+                copie = {t: c.execute(f"SELECT * FROM {t}").fetchall() for t in TABLES_VOLEES}
+                echantillon = c.execute("""SELECT d.pseudonyme, v.champ, v.chiffre FROM donnees.valeurs v
+                    JOIN donnees.dossiers d ON d.id = v.dossier_id ORDER BY d.cree_le DESC LIMIT 6""").fetchall()
+            texte = json.dumps(copie, ensure_ascii=False, default=str)
             mot = corps.recherche.strip()
-            trouves = octets.lower().count(mot.lower().encode()) if mot else None
-            return {"octets": len(octets), "occurrences": trouves, "lignes": lignes}
+            return {"octets": len(texte.encode()), "tables": len(copie), "lignes_copiees": sum(map(len, copie.values())),
+                    "occurrences": texte.lower().count(mot.lower()) if mot else None, "lignes": echantillon}
 
         @app.post("/api/demo/dossier-d-un-autre")
         def dossier_d_un_autre(request: Request):
             """Suppose que l'agent a obtenu l'identifiant d'un dossier qui ne lui est pas affecté."""
             with base.ouvrir() as c:
                 a = acteur(c, request, "agent")
-                l = c.execute("SELECT id, pseudonyme FROM dossiers WHERE agent_id != ? ORDER BY cree_le DESC LIMIT 1",
-                              (a["id"],)).fetchone()
+                l = c.execute("""SELECT id, pseudonyme FROM donnees.dossiers WHERE agent_id != %s AND service = %s
+                                 ORDER BY cree_le DESC LIMIT 1""", (a["id"], a["service"])).fetchone()
             if l is None:
                 raise Refus(409, "Aucun dossier d'un autre agent")
-            return dict(l)
+            return l
 
         @app.post("/api/demo/falsifier-journal")
         def falsifier():
@@ -741,10 +1036,37 @@ def creer_app(donnees: Path, coffre: Path, demo: bool = False, duree_exception: 
             cible = next((l for l in reversed(lignes) if l["decision"] == "refusé"), lignes[-1] if lignes else None)
             if cible is None:
                 raise Refus(409, "Le journal est vide : déposez d'abord une demande")
-            original = {k: cible[k] for k in ("id", "acteur", "decision")}
+            original = {k: cible[k] for k in ("id", "acteur", "decision", "action", "date")}
             cible["acteur"], cible["decision"] = "Personne", "autorisé"
             return {"avant": avant, "original": original, "apres": cles.verifier_journal(lignes, tete)}
 
-    if interface:
-        app.mount("/", StaticFiles(directory=interface, html=True))
+        @app.get("/api/demo/soustraitant")
+        def chez_le_soustraitant():
+            """Ce que le sous-traitant a reçu et conservé : tout ce qu'il saura jamais."""
+            stock = config.lots_soustraitant
+            return {"lots": stock.derniers(5) if stock else [], "protection": soustraitant.protection if soustraitant else None}
+
+        @app.post("/api/demo/reinitialiser")
+        def reinitialiser(request: Request):
+            with base.ouvrir() as c:
+                a = acteur(c, request, "ssi")
+                base.journaliser(c, maintenant(), a, "remise à zéro", moteur.Decision(True, "Démonstration réinitialisée"))
+            base.vider()
+            garnir(app, maintenant(), volume=True)
+            return {"ok": True}
+
+    if config.interface:
+        app.mount("/", InterfaceStatique(directory=config.interface, html=True))
     return app
+
+
+class InterfaceStatique(StaticFiles):
+    """Fichiers de l'interface ; toute autre adresse (lien profond de l'application) renvoie index.html."""
+
+    async def get_response(self, chemin: str, scope):
+        try:
+            return await super().get_response(chemin, scope)
+        except Exception as e:
+            if getattr(e, "status_code", None) == 404 and not chemin.startswith("api/") and "." not in chemin.rsplit("/", 1)[-1]:
+                return await super().get_response("index.html", scope)
+            raise

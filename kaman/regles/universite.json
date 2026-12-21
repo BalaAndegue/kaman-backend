@@ -1,6 +1,6 @@
 {
   "service": "universite",
-  "version": "1.1",
+  "version": "1.2",
   "libelle": "Université (fictive) : inscription",
   "responsable": "Université de démonstration",
   "base_juridique": {
@@ -41,7 +41,7 @@
       "champs": [
         "nom"
       ],
-      "exceptionnel": true
+      "exceptionnel": "usager"
     }
   },
   "statuts": [
