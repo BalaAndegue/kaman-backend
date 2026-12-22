@@ -1,6 +1,6 @@
 """Moteur de règles : toute opération passe par ici, et ce qui n'est pas prévu est refusé.
 
-Le moteur ne connaît aucun métier. Ajouter un service = ajouter un fichier JSON dans regles/.
+Le moteur ne connaît aucun métier : chaque structure publie son formulaire (champs, finalités, durées).
 """
 import json
 from dataclasses import dataclass
@@ -17,29 +17,74 @@ class Decision:
     champs: tuple = ()
 
 
+TYPES_CHAMP = {"texte", "texte_long", "nombre", "date", "email", "telephone", "choix", "oui_non"}
+BASES = {"consentement", "mission_interet_public", "obligation_legale", "contrat", "interet_vital"}
+
+
+class RegleInvalide(ValueError):
+    pass
+
+
+def valider_regle(r: dict, nom: str = "règle") -> dict:
+    """Vérifie et normalise une règle (fichier de départ ou formulaire publié par une structure).
+
+    Minimisation imposée : chaque champ doit servir au moins une finalité déclarée."""
+    def erreur(m):
+        raise RegleInvalide(f"{nom} : {m}")
+    manquantes = CLES_REGLE - r.keys()
+    if manquantes:
+        erreur(f"clés manquantes {sorted(manquantes)}")
+    if not 1 <= int(r["conservation_jours"]) <= 3650 or not r["statuts"]:
+        erreur("conservation (1 à 3650 jours) ou statuts invalides")
+    if r["base_juridique"].get("type") not in BASES:
+        erreur("base juridique inconnue")
+    if not r["champs"] or len(r["champs"]) > 30:
+        erreur("entre 1 et 30 champs")
+    for cle, c in r["champs"].items():
+        if not cle.replace("_", "").isalnum() or not cle.islower() or len(cle) > 40:
+            erreur(f"identifiant de champ invalide « {cle} »")
+        c.setdefault("type", "choix" if "choix" in c else "texte")
+        c.setdefault("requis", True)
+        if c["type"] not in TYPES_CHAMP or not str(c.get("libelle", "")).strip():
+            erreur(f"champ {cle} : type ou libellé invalide")
+        if c["type"] == "oui_non":
+            c["choix"] = ["Oui", "Non"]
+        if c["type"] == "choix" and len(c.get("choix") or []) < 2:
+            erreur(f"champ {cle} : une liste fermée demande au moins deux choix")
+        if c["type"] not in ("choix", "oui_non"):
+            c.pop("choix", None)
+    utilises = set()
+    for f_nom, f in r["finalites"].items():
+        inconnus = set(f["champs"]) - r["champs"].keys()
+        if inconnus:
+            erreur(f"finalité {f_nom}, champs inconnus {sorted(inconnus)}")
+        if not f["champs"] or not str(f.get("libelle", "")).strip():
+            erreur(f"finalité {f_nom} : libellé et champs requis")
+        utilises |= set(f["champs"])
+        # Qui ouvre un accès exceptionnel : un superviseur (deux personnes) ou la personne concernée.
+        v = f.get("validation", f.get("exceptionnel", False)) if "validation" in f else f.get("exceptionnel", False)
+        if v not in (False, True, None, "superviseur", "usager"):
+            erreur(f"finalité {f_nom}, valideur inconnu {v!r}")
+        f["validation"] = "superviseur" if v is True else (v or None)
+        f["exceptionnel"] = f["validation"] is not None
+    if not any(not f["exceptionnel"] for f in r["finalites"].values()):
+        erreur("au moins une finalité ordinaire (le traitement de la demande) est nécessaire")
+    if "traiter_demande" not in r["finalites"]:
+        erreur("la finalité « traiter_demande » est obligatoire")
+    inutiles = r["champs"].keys() - utilises
+    if inutiles:
+        erreur(f"minimisation : champ(s) sans finalité, à retirer : {', '.join(sorted(inutiles))}")
+    st = r["sous_traitance"]
+    if int(st["seuil"]) < 5 or any("choix" not in r["champs"].get(c, {}) for c in st["champs"]):
+        erreur("sous-traitance : seuil trop bas ou champ sans liste fermée")
+    return r
+
+
 def charger_regles(dossier: Path) -> dict:
-    """Charge et valide les règles. Une règle incohérente empêche le démarrage."""
+    """Règles de départ (fichiers JSON) : elles amorcent la base, où chaque structure publie ensuite les siennes."""
     regles = {}
     for chemin in sorted(dossier.glob("*.json")):
-        r = json.loads(chemin.read_text(encoding="utf-8"))
-        manquantes = CLES_REGLE - r.keys()
-        if manquantes:
-            raise ValueError(f"{chemin.name} : clés manquantes {sorted(manquantes)}")
-        if r["conservation_jours"] <= 0 or not r["statuts"]:
-            raise ValueError(f"{chemin.name} : conservation ou statuts invalides")
-        for nom, f in r["finalites"].items():
-            inconnus = set(f["champs"]) - r["champs"].keys()
-            if inconnus:
-                raise ValueError(f"{chemin.name} : finalité {nom}, champs inconnus {sorted(inconnus)}")
-            # Qui ouvre un accès exceptionnel : un superviseur (deux personnes) ou la personne concernée.
-            v = f.get("exceptionnel", False)
-            if v not in (False, True, "superviseur", "usager"):
-                raise ValueError(f"{chemin.name} : finalité {nom}, valideur inconnu {v!r}")
-            f["validation"] = "superviseur" if v is True else (v or None)
-            f["exceptionnel"] = f["validation"] is not None
-        st = r["sous_traitance"]
-        if st["seuil"] < 5 or any("choix" not in r["champs"].get(c, {}) for c in st["champs"]):
-            raise ValueError(f"{chemin.name} : sous-traitance, seuil trop bas ou champ sans liste fermée")
+        r = valider_regle(json.loads(chemin.read_text(encoding="utf-8")), chemin.name)
         regles[r["service"]] = r
     if not regles:
         raise ValueError("Aucune règle trouvée")
@@ -56,7 +101,7 @@ def decider_collecte(regle, acteur, champs, consentement) -> Decision:
     en_trop = set(champs) - regle["champs"].keys()
     if en_trop:
         return refus("Champ non nécessaire à ce service : " + ", ".join(sorted(en_trop)))
-    manquants = regle["champs"].keys() - set(champs)
+    manquants = {k for k, c in regle["champs"].items() if c.get("requis", True)} - set(champs)
     if manquants:
         return refus("Champ manquant : " + ", ".join(sorted(manquants)))
     if regle["base_juridique"]["type"] == "consentement" and not consentement:
@@ -76,6 +121,8 @@ def _contexte_agent(regle, acteur, dossier, maintenant):
         return refus("Durée de conservation dépassée")
     if regle["base_juridique"]["type"] == "consentement" and not dossier["consentement"]:
         return refus("Consentement retiré par l'usager")
+    if dossier.get("accord_parental") in ("en attente", "refusé"):
+        return refus("Personne mineure : accord parental requis (loi n° 2024/017, art. 9 (3))")
     return None
 
 

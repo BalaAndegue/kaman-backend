@@ -23,6 +23,10 @@ COMPTES = [
     ("daniel", "agent", "universite", "Daniel (agent)"),
     ("esther", "superviseur", "universite", "Esther (superviseure)"),
     ("ines", "ssi", None, "Inès (sécurité)"),
+    ("lina", "usager", None, None),
+    ("marc", "agent", "lycee", "Marc (agent)"),
+    ("rose", "superviseur", "lycee", "Rose (superviseure)"),
+    ("kaman", "admin", None, "Administration Kaman"),
 ]
 
 
@@ -77,7 +81,7 @@ class Lot:
 
     def __init__(self):
         self.dossiers, self.valeurs, self.cles, self.evenements = [], [], [], []
-        self.partages, self.exceptions = [], []
+        self.partages, self.exceptions, self.accords = [], [], []
 
 
 def histoire_amina(lot, comptes, deposer, maintenant):
@@ -171,6 +175,12 @@ def garnir(app, maintenant: int, volume: bool = False):
                 if agent["identifiant"] == "claire" and statut == statuts[0] and premier_claire is None:
                     premier_claire = d
             histoire_amina(lot, comptes, deposer, maintenant)
+            # Lina, 15 ans, rattachée à Amina : son inscription au lycée attend l'accord d'un parent (art. 9 (3)).
+            c.execute("UPDATE coffre.comptes SET mineur = TRUE, tuteur_id = %s, tutelle = 'acceptée' WHERE identifiant = 'lina'",
+                      (comptes["amina"]["id"],))
+            lina = deposer(comptes["lina"], "lycee", maintenant - 5 * 3600, "en attente", comptes["marc"], {
+                "nom": "Lina Exemple", "date_naissance": "2011-03-14", "classe": "Seconde C", "contact_parent": "600 11 22 33"})
+            lot.accords.append(lina["id"])
             if premier_claire:  # Sophie a une validation en attente dans sa boîte
                 motif = "Pièce manquante : rappeler la personne avant son rendez-vous"
                 lot.exceptions.append((premier_claire["id"], "mairie", comptes["claire"]["id"], "contacter_usager", motif,
@@ -198,6 +208,8 @@ def garnir(app, maintenant: int, volume: bool = False):
             cur.executemany("""INSERT INTO coffre.exceptions(dossier_id, service, agent_id, finalite, justification, etat,
                                demande_le, expire_le, valideur, decide_le) VALUES(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                             lot.exceptions)
+            for dossier_id in lot.accords:
+                cur.execute("UPDATE donnees.dossiers SET accord_parental = 'en attente' WHERE id = %s", (dossier_id,))
             sceller(cur, cles, regles, sorted(lot.evenements, key=lambda e: e[0]))
 
 

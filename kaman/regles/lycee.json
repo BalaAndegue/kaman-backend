@@ -1,0 +1,83 @@
+{
+  "service": "lycee",
+  "version": "1.0",
+  "libelle": "Lycée (fictif) : inscription en seconde",
+  "responsable": "Lycée de démonstration",
+  "description": "Inscription des élèves, mineurs pour la plupart : l'accord d'un parent est requis.",
+  "categorie": "Enseignement secondaire",
+  "base_juridique": {
+    "type": "consentement",
+    "libelle": "Consentement, appuyé par un parent pour un mineur",
+    "reference": "Loi n° 2024/017, art. 9 (1) et (3)"
+  },
+  "conservation_jours": 365,
+  "champs": {
+    "nom": {
+      "libelle": "Nom de l'élève",
+      "type": "texte",
+      "section": "L'élève"
+    },
+    "date_naissance": {
+      "libelle": "Date de naissance",
+      "type": "date",
+      "section": "L'élève",
+      "aide": "Pour vérifier l'âge d'entrée en seconde."
+    },
+    "classe": {
+      "libelle": "Classe demandée",
+      "type": "choix",
+      "section": "La scolarité",
+      "choix": [
+        "Seconde A",
+        "Seconde C",
+        "Seconde TI"
+      ]
+    },
+    "boursier": {
+      "libelle": "Demande de bourse",
+      "type": "oui_non",
+      "section": "La scolarité",
+      "requis": false
+    },
+    "contact_parent": {
+      "libelle": "Téléphone d'un parent",
+      "type": "telephone",
+      "section": "La famille",
+      "aide": "Joint seulement avec votre accord."
+    }
+  },
+  "finalites": {
+    "traiter_demande": {
+      "libelle": "Traiter l'inscription",
+      "champs": [
+        "date_naissance",
+        "classe",
+        "boursier"
+      ],
+      "exceptionnel": false
+    },
+    "contacter_famille": {
+      "libelle": "Contacter la famille",
+      "champs": [
+        "nom",
+        "contact_parent"
+      ],
+      "exceptionnel": "usager"
+    }
+  },
+  "statuts": [
+    "en attente",
+    "inscrit",
+    "refusé"
+  ],
+  "sous_traitance": {
+    "destinataire": "Prestataire de statistiques (fictif)",
+    "finalite": "Statistiques d'effectifs",
+    "champs": [
+      "classe",
+      "boursier"
+    ],
+    "seuil": 5
+  },
+  "partage_max_jours": 30
+}

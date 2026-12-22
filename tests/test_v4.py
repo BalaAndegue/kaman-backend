@@ -147,23 +147,23 @@ def compte(ssi, identifiant):
 
 def test_ssi_gere_les_comptes_sans_voir_les_donnees(client, appli):
     TestClient(appli, base_url="https://localhost").post(
-        "/api/inscription", json={"identifiant": "marc", "mot_de_passe": "un-mot-de-passe-long"})
-    marc = client("marc", "un-mot-de-passe-long")
+        "/api/inscription", json={"identifiant": "marcel", "mot_de_passe": "un-mot-de-passe-long"})
+    marc = client("marcel", "un-mot-de-passe-long")
     i = deposer_univ(marc)
     ines = client("ines")
     assert lire(ines, i).status_code == 403
     assert ines.get("/api/dossiers").status_code == 403
-    cible = compte(ines, "marc")
+    cible = compte(ines, "marcel")
     assert ines.post(f"/api/ssi/comptes/{cible['id']}/suspension", json={"suspendre": True}).status_code == 200
     assert marc.get("/api/moi").status_code == 401  # session fermée
-    client("marc", "un-mot-de-passe-long", attendu=403)
+    client("marcel", "un-mot-de-passe-long", attendu=403)
     r = ines.post(f"/api/ssi/comptes/{cible['id']}/reinitialisation").json()
     temporaire = r["mot_de_passe"]
-    m = client("marc", temporaire)
+    m = client("marcel", temporaire)
     assert m.get("/api/moi").json()["doit_changer"] is True
     assert m.post("/api/moi/mot-de-passe", json={"ancien": temporaire, "nouveau": "nouveau-secret-solide"}).status_code == 200
     assert m.get("/api/moi").json()["doit_changer"] is False
-    client("marc", "nouveau-secret-solide")
+    client("marcel", "nouveau-secret-solide")
     # Les comptes partagés de la démonstration restent intacts.
     assert ines.post(f"/api/ssi/comptes/{compte(ines, 'amina')['id']}/suspension",
                      json={"suspendre": True}).status_code == 409
@@ -297,7 +297,8 @@ def test_jeu_complet_coherent(horloge):
     c = TestClient(app, base_url="https://localhost")
     c.post("/api/connexion", json={"identifiant": "amina", "mot_de_passe": MOT_DE_PASSE})
     dossiers = c.get("/api/dossiers").json()
-    assert len(dossiers) == 2 and any(d["tentatives"] for d in dossiers)
+    assert len(dossiers) == 3 and any(d["tentatives"] for d in dossiers)
+    assert [d["accord_parental"] for d in dossiers if d["titulaire"] == "lina"] == ["en attente"]
     assert any(e["etat"] == "en attente" and e["valideur"] == "usager" for e in c.get("/api/exceptions").json())
     j = c.get("/api/journal").json()
     assert j["integrite"]["integre"] and j["integrite"]["entrees"] > 1000

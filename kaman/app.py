@@ -11,6 +11,8 @@ from urllib.parse import urlsplit
 
 import psycopg
 from fastapi import FastAPI, Request, Response
+from fastapi.concurrency import run_in_threadpool
+from psycopg.types.json import Json
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -80,6 +82,42 @@ class Connexion(Strict):
 class Inscription(Strict):
     identifiant: str = Field(pattern=r"^[a-z0-9._-]{3,32}$")
     mot_de_passe: str = Field(min_length=12, max_length=200)
+    mineur: bool = False
+    tuteur: str | None = Field(default=None, max_length=64)
+
+
+class Publication(Strict):
+    regle: dict
+
+
+class NouvelleStructure(Strict):
+    service: str = Field(pattern=r"^[a-z][a-z0-9_]{2,30}$")
+    libelle: str = Field(min_length=3, max_length=120)
+    responsable: str = Field(min_length=3, max_length=120)
+    description: str = Field(default="", max_length=300)
+    categorie: str = Field(default="", max_length=60)
+    superviseur: str = Field(pattern=r"^[a-z0-9._-]{3,32}$")
+    nom_superviseur: str = Field(min_length=2, max_length=80)
+
+
+class NouvelAgent(Strict):
+    identifiant: str = Field(pattern=r"^[a-z0-9._-]{3,32}$")
+    nom: str = Field(min_length=2, max_length=80)
+
+
+class Requete(Strict):
+    service: str = Field(max_length=40)
+    type: str = Field(max_length=20)
+    precision: str = Field(default="", max_length=300)
+
+
+class ReponseRequete(Strict):
+    etat: str = Field(max_length=20)
+    reponse: str = Field(min_length=5, max_length=600)
+
+
+class Accord(Strict):
+    accepter: bool
 
 
 class ChangementMotDePasse(Strict):
@@ -164,10 +202,68 @@ TABLES_VOLEES = ("donnees.dossiers", "donnees.valeurs", "coffre.comptes", "coffr
                  "coffre.partages", "coffre.signalements", "coffre.journal", "coffre.tete", "coffre.lots")
 
 
+# Droits de la personne concernée (loi n° 2024/017, titre III). Délai indicatif : à fixer par voie réglementaire.
+TYPES_REQUETE = {"acces": "Accès et copie de mes données (art. 39)", "rectification": "Rectification (art. 42)",
+                 "effacement": "Effacement (art. 37 et 38)", "opposition": "Opposition (art. 40)",
+                 "portabilite": "Portabilité (art. 43)"}
+DELAI_REQUETE = 30 * 86400
+
+
+def version_suivante(v: str) -> str:
+    try:
+        majeure, mineure = v.split(".")
+        return f"{int(majeure)}.{int(mineure) + 1}"
+    except ValueError:
+        return f"{v}.1"
+
+
+def modele_formulaire(n: NouvelleStructure) -> dict:
+    """Formulaire de départ d'une nouvelle structure : minimal, à enrichir par son superviseur."""
+    return {"service": n.service, "version": "1.0", "libelle": n.libelle, "responsable": n.responsable,
+            "description": n.description, "categorie": n.categorie,
+            "base_juridique": {"type": "consentement", "libelle": "Consentement de la personne", "reference": "Loi n° 2024/017, art. 9 (1)"},
+            "conservation_jours": 90,
+            "champs": {"nom": {"libelle": "Nom complet", "type": "texte", "section": "Vous"},
+                       "contact": {"libelle": "Téléphone", "type": "telephone", "section": "Vous"},
+                       "objet": {"libelle": "Objet de la demande", "type": "choix", "section": "Votre demande",
+                                 "choix": ["Information", "Rendez-vous", "Autre demande"]}},
+            "finalites": {"traiter_demande": {"libelle": "Traiter la demande", "champs": ["objet"], "exceptionnel": False},
+                          "contacter_usager": {"libelle": "Contacter l'usager", "champs": ["nom", "contact"], "exceptionnel": "usager"}},
+            "statuts": ["en attente", "traité", "clôturé"],
+            "sous_traitance": {"destinataire": "Prestataire de statistiques (fictif)", "finalite": "Statistiques", "champs": ["objet"], "seuil": 5},
+            "partage_max_jours": 30}
+
+
 def creer_app(config: Config) -> FastAPI:
-    regles = moteur.charger_regles(ICI / "regles")
+    depart = moteur.charger_regles(ICI / "regles")
+    regles: dict = {}  # formulaires en vigueur, publiés par les structures (table donnees.formulaires)
+    repere_regles = {"valeur": None}
     cles = config.coffre
     base = Base(config.base, cles)
+
+    def actualiser_regles(c):
+        """Recharge les formulaires si une structure en a publié un nouveau (une requête légère à chaque appel)."""
+        r = c.execute("SELECT coalesce(max(id), 0) AS m, count(*) AS n FROM donnees.formulaires").fetchone()
+        if r["n"] == 0:
+            for regle in depart.values():
+                c.execute("""INSERT INTO donnees.formulaires(service, version, regle, publie_le, publie_par)
+                             VALUES(%s, %s, %s, %s, 'Kaman') ON CONFLICT DO NOTHING""",
+                          (regle["service"], regle["version"], Json(regle), maintenant()))
+            r = c.execute("SELECT coalesce(max(id), 0) AS m, count(*) AS n FROM donnees.formulaires").fetchone()
+        if (r["m"], r["n"]) != repere_regles["valeur"]:
+            lignes = c.execute("""SELECT DISTINCT ON (service) service, regle FROM donnees.formulaires
+                                  ORDER BY service, id DESC""").fetchall()
+            nouvelles = {l["service"]: moteur.valider_regle(l["regle"], l["service"]) for l in lignes}
+            regles.clear()
+            regles.update(nouvelles)
+            repere_regles["valeur"] = (r["m"], r["n"])
+
+    def rafraichir():
+        with base.ouvrir() as c:
+            c.execute("SELECT pg_advisory_xact_lock(7005)")
+            actualiser_regles(c)
+
+    rafraichir()
     modele = config.modele or ia.Modele.absent()
     soustraitant, demo, duree_exception = config.soustraitant, config.demo, config.duree_exception
     origines = set(config.origines)
@@ -181,6 +277,8 @@ def creer_app(config: Config) -> FastAPI:
         if (request.method not in ("GET", "HEAD") and origine and origine not in origines
                 and urlsplit(origine).netloc != request.headers.get("host")):
             return JSONResponse({"erreur": "Origine refusée"}, 403)
+        if request.url.path.startswith("/api/"):
+            await run_in_threadpool(rafraichir)
         reponse = await suite(request)
         reponse.headers["Content-Security-Policy"] = (
             "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; "
@@ -232,7 +330,16 @@ def creer_app(config: Config) -> FastAPI:
             raise Refus(401, "Mot de passe temporaire expiré : compte suspendu")
         if roles and l["role"] not in roles:
             raise Refus(403, "Action non prévue pour votre rôle")
-        return dict(l)
+        a = dict(l)
+        # Autorité parentale (art. 9 (3)) : un parent agit aussi sur les dossiers de ses enfants rattachés.
+        a["enfants"] = c.execute("""SELECT id, identifiant FROM coffre.comptes WHERE tuteur_id = %s
+                                    AND tutelle = 'acceptée' AND etat = 'actif'""", (a["id"],)).fetchall() if a["role"] == "usager" else []
+        return a
+
+    def titulaires(a) -> dict:
+        """Pseudonyme -> titulaire (« vous » ou l'enfant), pour l'usager et ses enfants rattachés."""
+        gens = [(a["id"], None), *[(e["id"], e["identifiant"]) for e in a.get("enfants", [])]]
+        return {cles.pseudonyme(s, i): nom for s in regles for i, nom in gens}
 
     def trouver(c, dossier_id):
         l = c.execute("SELECT * FROM donnees.dossiers WHERE id = %s", (dossier_id,)).fetchone()
@@ -241,10 +348,13 @@ def creer_app(config: Config) -> FastAPI:
         return dict(l)
 
     def proprietaire(a, dossier) -> bool:
-        return a["role"] == "usager" and cles.pseudonyme(dossier["service"], a["id"]) == dossier["pseudonyme"]
+        return a["role"] == "usager" and dossier["pseudonyme"] in titulaires(a)
 
     def pseudonymes(a) -> list:
-        return [cles.pseudonyme(s, a["id"]) for s in regles]
+        return list(titulaires(a))
+
+    def dossier_d_enfant(a, dossier) -> bool:
+        return a["role"] == "usager" and titulaires(a).get(dossier["pseudonyme"]) is not None
 
     def trancher(c, a, action, d, dossier=None, finalite="", version="", code=403):
         """Journalise la décision, puis arrête l'opération si elle est refusée."""
@@ -311,12 +421,21 @@ def creer_app(config: Config) -> FastAPI:
     @app.post("/api/inscription", status_code=201)
     def inscription(corps: Inscription):
         with base.ouvrir() as c:
+            tuteur = None
+            if corps.mineur:
+                # Art. 9 (3) : le consentement d'un mineur n'est valable qu'appuyé par celui d'un parent.
+                tuteur = c.execute("""SELECT id FROM coffre.comptes WHERE identifiant = %s AND role = 'usager'
+                                      AND NOT mineur AND etat = 'actif'""", ((corps.tuteur or "").strip().lower(),)).fetchone()
+                if tuteur is None:
+                    raise Refus(422, "Indiquez l'identifiant Kaman d'un parent ou de votre représentant légal")
             try:
-                c.execute("""INSERT INTO coffre.comptes(identifiant, empreinte, role, cree_le)
-                             VALUES(%s, %s, 'usager', %s)""", (corps.identifiant, hacher(corps.mot_de_passe), maintenant()))
+                c.execute("""INSERT INTO coffre.comptes(identifiant, empreinte, role, cree_le, mineur, tuteur_id, tutelle)
+                             VALUES(%s, %s, 'usager', %s, %s, %s, %s)""",
+                          (corps.identifiant, hacher(corps.mot_de_passe), maintenant(), corps.mineur,
+                           tuteur["id"] if tuteur else None, "en attente" if tuteur else None))
             except psycopg.errors.UniqueViolation:
                 raise Refus(409, "Identifiant déjà pris") from None
-        return {"ok": True}
+        return {"ok": True, "tutelle": "en attente" if corps.mineur else None}
 
     @app.post("/api/connexion")
     def connexion(corps: Connexion, reponse: Response):
@@ -367,14 +486,17 @@ def creer_app(config: Config) -> FastAPI:
                 "motifs_signalement": MOTIFS_SIGNALEMENT, "reponses_signalement": REPONSES_SIGNALEMENT,
                 "mot_de_passe_demo": MOT_DE_PASSE if demo else None,
                 "comptes_demo": [{"identifiant": i, "role": r, "service": s, "nom": n} for i, r, s, n in COMPTES]
-                if demo else [],
+                if demo else [], "types_requete": TYPES_REQUETE, "delai_requete_jours": DELAI_REQUETE // 86400,
                 "ia": modele.disponible(), "soustraitant": soustraitant.protection if soustraitant else None}
 
     @app.get("/api/moi")
     def moi(request: Request):
         with base.ouvrir() as c:
             a = acteur(c, request)
-        return {**{k: a[k] for k in ("identifiant", "role", "service", "nom", "temporaire_jusqu_au")},
+            tuteur = c.execute("SELECT identifiant FROM coffre.comptes WHERE id = %s", (a["tuteur_id"],)).fetchone() \
+                if a["tuteur_id"] else None
+        return {**{k: a[k] for k in ("identifiant", "role", "service", "nom", "temporaire_jusqu_au", "mineur", "tutelle")},
+                "tuteur": tuteur["identifiant"] if tuteur else None, "enfants": [e["identifiant"] for e in a["enfants"]],
                 "doit_changer": a["temporaire_jusqu_au"] is not None,
                 "compte_demo": demo and a["identifiant"] in COMPTES_DEMO}
 
@@ -405,7 +527,9 @@ def creer_app(config: Config) -> FastAPI:
                 raise Refus(404, "Service inconnu")
             d = moteur.decider_collecte(regle, a, corps.champs, corps.consentement)
             if d.autorise and corps.regle_version != regle["version"]:
-                d = moteur.refus("La notice a changé : rechargez la page")
+                d = moteur.refus("Le formulaire a changé : rechargez la page")
+            if d.autorise and a["mineur"] and a["tutelle"] != "acceptée":
+                d = moteur.refus("Personne mineure : un parent doit d'abord accepter le rattachement (art. 9 (3))")
             # L'agent le moins chargé du service reçoit le dossier.
             agent = c.execute("""SELECT p.id FROM coffre.comptes p LEFT JOIN donnees.dossiers d
                                  ON d.agent_id = p.id AND d.statut = %s
@@ -423,9 +547,11 @@ def creer_app(config: Config) -> FastAPI:
                 if c.execute("SELECT 1 FROM donnees.dossiers WHERE id = %s", (dossier["id"],)).fetchone():
                     raise Refus(409, "Dossier déjà enregistré")
             trancher(c, a, "collecte", d, dossier, version=regle["version"], code=422)
-            c.execute("INSERT INTO donnees.dossiers VALUES(%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            c.execute("""INSERT INTO donnees.dossiers(id, service, pseudonyme, statut, agent_id, cree_le, expire_le,
+                         regle_version, consentement, accord_parental) VALUES(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                       (dossier["id"], corps.service, dossier["pseudonyme"], regle["statuts"][0], agent["id"], t,
-                       t + regle["conservation_jours"] * 86400, regle["version"], corps.consentement))
+                       t + regle["conservation_jours"] * 86400, regle["version"], corps.consentement,
+                       "en attente" if a["mineur"] else None))
             for champ, v in corps.champs.items():
                 ranger(c, dossier["id"], champ, v)
         return {"id": dossier["id"]}
@@ -463,7 +589,9 @@ def creer_app(config: Config) -> FastAPI:
                     {"finalite": e["finalite"], "etat": "expirée" if e["etat"] == "acceptée" and not actif else e["etat"],
                      "expire_le": e["expire_le"], "valideur": e["valideur"]})
         vides = {"lectures": 0, "tentatives": 0, "activite": None}
-        return [{**{k: l[k] for k in ("id", "service", "pseudonyme", "statut", "cree_le", "expire_le", "consentement")},
+        qui = titulaires(a) if a["role"] == "usager" else {}
+        return [{**{k: l[k] for k in ("id", "service", "pseudonyme", "statut", "cree_le", "expire_le", "consentement",
+                                      "accord_parental")}, "titulaire": qui.get(l["pseudonyme"]),
                  "affecte": l["agent_id"] == a["id"], "expire": l["expire_le"] <= t,
                  **{k: activite.get(l["id"], vides)[k] for k in vides},
                  "demandes": demandes.get(l["id"], [])} for l in lignes]
@@ -556,6 +684,8 @@ def creer_app(config: Config) -> FastAPI:
             a, dossier = acteur(c, request), trouver(c, dossier_id)
             regle, t = regles[dossier["service"]], maintenant()
             exiger_proprietaire(c, a, dossier, "partage")
+            if a["mineur"]:
+                trancher(c, a, "partage", moteur.refus("Personne mineure : le partage revient à un parent"), dossier)
             autre = c.execute("SELECT * FROM coffre.comptes WHERE identifiant = %s AND role = 'usager' AND etat = 'actif'",
                               (corps.identifiant,)).fetchone()
             if autre is None or autre["id"] == a["id"]:
@@ -807,7 +937,7 @@ def creer_app(config: Config) -> FastAPI:
                     WHERE e.service = %s AND (%s = 'superviseur' OR e.agent_id = %s) ORDER BY e.id DESC LIMIT 50""",
                                    (a["service"], a["role"], a["id"])).fetchall()
         for l in lignes:
-            f = regles[l["service"]]["finalites"][l["finalite"]]
+            f = regles.get(l["service"], {}).get("finalites", {}).get(l["finalite"], {"libelle": l["finalite"], "champs": []})
             l["finalite_libelle"], l["champs"] = f["libelle"], f["champs"]
             l["en_cours"] = l["etat"] == "acceptée" and (l["expire_le"] or 0) > t
             if l["etat"] == "acceptée" and not l["en_cours"]:
@@ -824,6 +954,8 @@ def creer_app(config: Config) -> FastAPI:
             dossier, regle = trouver(c, e["dossier_id"]), regles[e["service"]]
             if e["valideur"] == "usager":
                 d, action = moteur.decider_consentement(proprietaire(a, dossier), e), "consentement à un accès"
+                if d.autorise and a.get("mineur"):
+                    d = moteur.refus("Personne mineure : un parent répond à sa place (art. 9 (3))")
                 if d.autorise and corps.accepter and corps.minutes not in DUREES_CONSENTEMENT:
                     raise Refus(422, "Durée : 5, 15 ou 60 minutes")
                 secondes, qui = (corps.minutes or 0) * 60, "la personne concernée"
@@ -1000,6 +1132,194 @@ def creer_app(config: Config) -> FastAPI:
         return {"integrite": cles.verifier_journal(lignes, tete), "comptes": comptes, "signalements": signalements,
                 "temporaires": temporaires, "refus_7_jours": sum(1 for l in refus if l["date"] > t - 7 * 86400),
                 "alertes": [{k: v for k, v in l.items() if k != "sceau"} for l in masquer_usagers(refus[-30:])[::-1]]}
+
+    # --- Autorité parentale : rattachement et accord sur les dossiers d'un mineur (art. 9 (3), art. 40 (3)) ---
+
+    @app.get("/api/tutelle")
+    def tutelle(request: Request):
+        with base.ouvrir() as c:
+            a = acteur(c, request, "usager")
+            enfants = c.execute("""SELECT id, identifiant, tutelle, cree_le FROM coffre.comptes WHERE tuteur_id = %s
+                                   AND tutelle IN ('en attente', 'acceptée') ORDER BY identifiant""", (a["id"],)).fetchall()
+            parent = c.execute("SELECT identifiant FROM coffre.comptes WHERE id = %s", (a["tuteur_id"],)).fetchone() \
+                if a["tuteur_id"] else None
+            for e in enfants:
+                p = [cles.pseudonyme(s, e["id"]) for s in regles]
+                e["dossiers"] = c.execute("""SELECT id, service, statut, cree_le, accord_parental FROM donnees.dossiers
+                                             WHERE pseudonyme = ANY(%s) ORDER BY cree_le DESC""", (p,)).fetchall() \
+                    if e["tutelle"] == "acceptée" else []
+        return {"mineur": a["mineur"], "parent": parent["identifiant"] if parent else None, "etat": a["tutelle"],
+                "enfants": enfants}
+
+    @app.post("/api/tutelle/{enfant_id}/decision")
+    def decider_tutelle(enfant_id: int, corps: Accord, request: Request):
+        with base.ouvrir() as c:
+            a = acteur(c, request, "usager")
+            e = c.execute("SELECT * FROM coffre.comptes WHERE id = %s AND tuteur_id = %s", (enfant_id, a["id"])).fetchone()
+            if e is None:
+                raise Refus(404, "Aucune demande de rattachement")
+            etat = "acceptée" if corps.accepter else "refusée"
+            c.execute("UPDATE coffre.comptes SET tutelle = %s, tuteur_id = %s WHERE id = %s",
+                      (etat, a["id"] if corps.accepter else None, enfant_id))
+            base.journaliser(c, maintenant(), a, "rattachement parental", moteur.Decision(
+                corps.accepter, f"{e['identifiant']} : rattachement {etat} par un parent"))
+        return {"ok": True}
+
+    @app.post("/api/dossiers/{dossier_id}/accord-parental")
+    def accord_parental(dossier_id: str, corps: Accord, request: Request):
+        with base.ouvrir() as c:
+            a, dossier = acteur(c, request, "usager"), trouver(c, dossier_id)
+            if not dossier_d_enfant(a, dossier):
+                trancher(c, a, "accord parental", moteur.refus("Seul un parent rattaché peut répondre"), dossier)
+            d = moteur.Decision(True, "Accord du parent : le traitement peut commencer" if corps.accepter
+                                else "Refus du parent : aucun agent n'ouvrira ce dossier (art. 40 (3))")
+            trancher(c, a, "accord parental", d, dossier, version=dossier["regle_version"])
+            c.execute("UPDATE donnees.dossiers SET accord_parental = %s WHERE id = %s",
+                      ("accordé" if corps.accepter else "refusé", dossier_id))
+        return {"ok": True}
+
+    # --- Formulaires : chaque structure publie le sien, versionné, sous contrôle de minimisation ---
+
+    @app.get("/api/formulaire")
+    def formulaire(request: Request):
+        with base.ouvrir() as c:
+            a = acteur(c, request, "superviseur")
+            historique = c.execute("""SELECT version, publie_le, publie_par FROM donnees.formulaires WHERE service = %s
+                                      ORDER BY id DESC LIMIT 20""", (a["service"],)).fetchall()
+            dossiers = c.execute("SELECT regle_version AS version, count(*) AS n FROM donnees.dossiers WHERE service = %s "
+                                 "GROUP BY 1", (a["service"],)).fetchall()
+        return {"actuel": regles[a["service"]], "historique": historique, "dossiers_par_version": dossiers}
+
+    @app.post("/api/formulaire")
+    def publier(corps: Publication, request: Request):
+        if len(json.dumps(corps.regle)) > 60_000:
+            raise Refus(413, "Formulaire trop volumineux")
+        with base.ouvrir() as c:
+            a = acteur(c, request, "superviseur")
+            ancien = regles[a["service"]]
+            nouveau = {**json.loads(json.dumps(corps.regle)), "service": a["service"],
+                       "version": version_suivante(ancien["version"])}
+            try:
+                moteur.valider_regle(nouveau, "formulaire")
+            except moteur.RegleInvalide as e:
+                trancher(c, a, "publication du formulaire", moteur.refus(str(e).split(" : ", 1)[-1]), code=422)
+            ajoutes, retires = nouveau["champs"].keys() - ancien["champs"].keys(), ancien["champs"].keys() - nouveau["champs"].keys()
+            ecart = "; ".join(x for x in (f"ajout : {', '.join(sorted(ajoutes))}" if ajoutes else "",
+                                          f"retrait : {', '.join(sorted(retires))}" if retires else "") if x) or "ajustements"
+            base.journaliser(c, maintenant(), a, "publication du formulaire", moteur.Decision(
+                True, f"Version {nouveau['version']} ({ecart}). Les dossiers déjà déposés gardent leur version.",
+                tuple(sorted(nouveau["champs"]))), version=nouveau["version"])
+            c.execute("""INSERT INTO donnees.formulaires(service, version, regle, publie_le, publie_par)
+                         VALUES(%s, %s, %s, %s, %s)""", (a["service"], nouveau["version"], Json(nouveau), maintenant(),
+                                                        a["nom"] or a["identifiant"]))
+            actualiser_regles(c)
+        return {"version": nouveau["version"], "regle": regles[a["service"]]}
+
+    def creer_compte(c, identifiant, role, service, nom):
+        temporaire = "-".join(secrets.token_hex(3) for _ in range(4))
+        try:
+            c.execute("""INSERT INTO coffre.comptes(identifiant, empreinte, role, service, nom, cree_le, temporaire_jusqu_au)
+                         VALUES(%s, %s, %s, %s, %s, %s, %s)""",
+                      (identifiant, hacher(temporaire), role, service, nom, maintenant(), maintenant() + DUREE_TEMPORAIRE))
+        except psycopg.errors.UniqueViolation:
+            raise Refus(409, f"Identifiant déjà pris : {identifiant}") from None
+        return {"identifiant": identifiant, "mot_de_passe": temporaire, "jusqu_au": maintenant() + DUREE_TEMPORAIRE}
+
+    @app.get("/api/equipe")
+    def equipe(request: Request):
+        with base.ouvrir() as c:
+            a = acteur(c, request, "superviseur")
+            return c.execute("""SELECT p.id, p.identifiant, p.nom, p.role, p.etat, p.derniere_connexion,
+                                count(d.id) FILTER (WHERE d.statut = %s) AS en_attente, count(d.id) AS dossiers
+                                FROM coffre.comptes p LEFT JOIN donnees.dossiers d ON d.agent_id = p.id
+                                WHERE p.service = %s AND p.role IN ('agent', 'superviseur') GROUP BY p.id ORDER BY p.role, p.identifiant""",
+                             (regles[a["service"]]["statuts"][0], a["service"])).fetchall()
+
+    @app.post("/api/equipe", status_code=201)
+    def ajouter_agent(corps: NouvelAgent, request: Request):
+        with base.ouvrir() as c:
+            a = acteur(c, request, "superviseur")
+            compte = creer_compte(c, corps.identifiant, "agent", a["service"], corps.nom)
+            base.journaliser(c, maintenant(), a, "création de compte", moteur.Decision(
+                True, f"Agent {corps.identifiant} : mot de passe temporaire valable 24 h"))
+        return compte
+
+    # --- Administration Kaman : les structures affiliées ---
+
+    @app.get("/api/admin/structures")
+    def structures(request: Request):
+        with base.ouvrir() as c:
+            acteur(c, request, "admin")
+            comptes = {l["service"]: l for l in c.execute("""SELECT service, count(*) FILTER (WHERE role = 'agent') AS agents,
+                string_agg(identifiant, ', ') FILTER (WHERE role = 'superviseur') AS superviseurs
+                FROM coffre.comptes WHERE service IS NOT NULL GROUP BY service""")}
+            dossiers = {l["service"]: l["n"] for l in c.execute("SELECT service, count(*) AS n FROM donnees.dossiers GROUP BY 1")}
+            versions = {l["service"]: l["n"] for l in c.execute("SELECT service, count(*) AS n FROM donnees.formulaires GROUP BY 1")}
+        return [{"service": s, "libelle": r["libelle"], "responsable": r["responsable"], "categorie": r.get("categorie", ""),
+                 "description": r.get("description", ""), "version": r["version"], "versions": versions.get(s, 0),
+                 "champs": len(r["champs"]), "base_juridique": r["base_juridique"]["libelle"], "dossiers": dossiers.get(s, 0),
+                 "agents": comptes.get(s, {}).get("agents", 0), "superviseurs": comptes.get(s, {}).get("superviseurs")}
+                for s, r in sorted(regles.items())]
+
+    @app.post("/api/admin/structures", status_code=201)
+    def nouvelle_structure(corps: NouvelleStructure, request: Request):
+        with base.ouvrir() as c:
+            a = acteur(c, request, "admin")
+            if corps.service in regles:
+                raise Refus(409, "Cette structure existe déjà")
+            regle = moteur.valider_regle(modele_formulaire(corps), corps.service)
+            c.execute("""INSERT INTO donnees.formulaires(service, version, regle, publie_le, publie_par)
+                         VALUES(%s, %s, %s, %s, %s)""", (corps.service, "1.0", Json(regle), maintenant(), a["nom"] or a["identifiant"]))
+            compte = creer_compte(c, corps.superviseur, "superviseur", corps.service, corps.nom_superviseur)
+            base.journaliser(c, maintenant(), {**a, "service": corps.service}, "affiliation d'une structure", moteur.Decision(
+                True, f"{corps.libelle} : formulaire 1.0, superviseur {corps.superviseur}"))
+            actualiser_regles(c)
+        return {"service": corps.service, "superviseur": compte}
+
+    # --- Exercice des droits : demandes formelles adressées au responsable du traitement ---
+
+    @app.get("/api/requetes")
+    def requetes(request: Request):
+        with base.ouvrir() as c:
+            a = acteur(c, request, "usager", "superviseur")
+            if a["role"] == "usager":
+                return c.execute("SELECT * FROM coffre.requetes WHERE compte_id = %s ORDER BY id DESC", (a["id"],)).fetchall()
+            lignes = c.execute("SELECT * FROM coffre.requetes WHERE service = %s ORDER BY etat = 'ouverte' DESC, id DESC",
+                               (a["service"],)).fetchall()
+        return [{k: v for k, v in l.items() if k != "compte_id"} for l in lignes]  # le superviseur ne voit qu'un pseudonyme
+
+    @app.post("/api/requetes", status_code=201)
+    def nouvelle_requete(corps: Requete, request: Request):
+        if corps.type not in TYPES_REQUETE:
+            raise Refus(422, "Type de demande inconnu")
+        with base.ouvrir() as c:
+            a = acteur(c, request, "usager")
+            if corps.service not in regles:
+                raise Refus(404, "Structure inconnue")
+            t, cible = maintenant(), {"id": None, "service": corps.service, "pseudonyme": cles.pseudonyme(corps.service, a["id"])}
+            base.journaliser(c, t, a, "demande d'exercice d'un droit", moteur.Decision(
+                True, f"{TYPES_REQUETE[corps.type]} : réponse attendue sous {DELAI_REQUETE // 86400} jours"), cible)
+            r = c.execute("""INSERT INTO coffre.requetes(compte_id, service, pseudonyme, type, precision, cree_le, echeance)
+                             VALUES(%s, %s, %s, %s, %s, %s, %s) RETURNING id""",
+                          (a["id"], corps.service, cible["pseudonyme"], corps.type, corps.precision.strip(), t, t + DELAI_REQUETE)).fetchone()
+        return {"id": r["id"]}
+
+    @app.post("/api/requetes/{requete_id}/reponse")
+    def repondre_requete(requete_id: int, corps: ReponseRequete, request: Request):
+        if corps.etat not in ("traitée", "refusée"):
+            raise Refus(422, "État : traitée ou refusée")
+        with base.ouvrir() as c:
+            a = acteur(c, request, "superviseur")
+            q = c.execute("SELECT * FROM coffre.requetes WHERE id = %s AND service = %s FOR UPDATE", (requete_id, a["service"])).fetchone()
+            if q is None:
+                raise Refus(404, "Demande introuvable")
+            if q["etat"] != "ouverte":
+                raise Refus(409, "Demande déjà traitée")
+            base.journaliser(c, maintenant(), a, "réponse à une demande de droit", moteur.Decision(
+                True, f"{TYPES_REQUETE[q['type']]} : {corps.etat}"), {"id": None, "service": q["service"], "pseudonyme": q["pseudonyme"]})
+            c.execute("UPDATE coffre.requetes SET etat = %s, reponse = %s, repondu_le = %s WHERE id = %s",
+                      (corps.etat, corps.reponse.strip(), maintenant(), requete_id))
+        return {"ok": True}
 
     # --- Attaques simulées et remise à zéro (mode démonstration uniquement) ---
 

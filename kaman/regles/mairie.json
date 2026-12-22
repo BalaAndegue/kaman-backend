@@ -1,6 +1,6 @@
 {
   "service": "mairie",
-  "version": "1.2",
+  "version": "1.3",
   "libelle": "Mairie (fictive) : demande de rendez-vous",
   "responsable": "Mairie de démonstration",
   "base_juridique": {
@@ -11,10 +11,17 @@
   "conservation_jours": 90,
   "champs": {
     "nom": {
-      "libelle": "Nom complet"
+      "libelle": "Nom complet",
+      "type": "texte",
+      "section": "Vous",
+      "aide": "Tel qu'il figure sur votre pièce d'identité."
     },
     "contact": {
-      "libelle": "Téléphone ou e-mail"
+      "libelle": "Téléphone ou e-mail",
+      "type": "texte",
+      "section": "Vous",
+      "aide": "Pour vous prévenir si le créneau change.",
+      "exemple": "600 11 22 33"
     },
     "commune": {
       "libelle": "Commune de résidence",
@@ -27,7 +34,8 @@
         "Yaoundé VI",
         "Yaoundé VII",
         "Autre commune"
-      ]
+      ],
+      "section": "Votre demande"
     },
     "motif": {
       "libelle": "Motif du rendez-vous",
@@ -37,7 +45,15 @@
         "Acte de mariage",
         "Acte de décès",
         "Autre démarche"
-      ]
+      ],
+      "section": "Votre demande"
+    },
+    "date_souhaitee": {
+      "libelle": "Date souhaitée",
+      "type": "date",
+      "requis": false,
+      "section": "Votre demande",
+      "aide": "Facultatif : la mairie propose un créneau proche."
     }
   },
   "finalites": {
@@ -45,7 +61,8 @@
       "libelle": "Traiter la demande",
       "champs": [
         "motif",
-        "commune"
+        "commune",
+        "date_souhaitee"
       ],
       "exceptionnel": false
     },
@@ -72,5 +89,7 @@
     ],
     "seuil": 5
   },
-  "partage_max_jours": 30
+  "partage_max_jours": 30,
+  "description": "Prise de rendez-vous pour les actes d'état civil et les légalisations.",
+  "categorie": "Administration"
 }

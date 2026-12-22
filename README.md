@@ -97,8 +97,28 @@ L'API se déploie telle quelle (FastAPI, point d'entrée `index.py`, région Par
 | sophie | superviseure de la mairie ; une validation l'attend |
 | daniel, esther | agent et superviseure de l'université |
 | ines | administratrice sécurité : comptes, alertes, intégrité, jamais le contenu |
+| lina | 15 ans, rattachée à Amina : son dossier au lycée attend l'accord de sa mère |
+| marc, rose | agent et superviseure du lycée ; Rose publie le formulaire du lycée |
+| kaman | administration Kaman : affilie les structures, ne voit aucune donnée personnelle |
 
 Mot de passe commun : `demo-kaman-2026`. Ces comptes n'existent qu'en mode démonstration, et leur mot de passe ne peut pas être changé.
+
+## Structures, formulaires, familles et droits
+
+- **Affiliation.** L'administration Kaman affilie une structure : un formulaire de départ et un compte superviseur
+  (mot de passe temporaire). Elle voit le catalogue et des compteurs, jamais une donnée personnelle.
+- **Formulaires publiés par la structure.** Le superviseur édite son formulaire (types : texte, date, nombre, courriel,
+  téléphone, liste fermée, oui/non ; sections, aides, champs facultatifs), puis publie une nouvelle version
+  (`POST /api/formulaire`). Le serveur la valide : **un champ qui ne sert aucune finalité est refusé** (minimisation).
+  Chaque version est gardée (`donnees.formulaires`), journalisée, et prise en compte à chaud par toutes les instances ;
+  un dossier garde la version sous laquelle il a été déposé.
+- **Équipe.** Le superviseur crée les comptes de ses agents.
+- **Mineurs (art. 9 (3), 18, 40 (3)).** À l'inscription, un mineur désigne un parent, qui doit accepter le rattachement.
+  Chaque dossier d'un mineur attend l'accord parental : tant qu'il manque, aucun agent ne l'ouvre et l'assistant refuse.
+  Le parent voit les dossiers de l'enfant ; le mineur ne peut ni partager ni accorder seul un accès.
+- **Droits (art. 37 à 43).** L'usager adresse à une structure une demande d'accès, de rectification, d'effacement,
+  d'opposition ou de portabilité ; la structure la reçoit sous pseudonyme et répond. Délai indicatif : 30 jours.
+- **Partage de groupe.** Un même partage peut viser plusieurs personnes ; chacune garde un accès séparé, révocable.
 
 ## Déroulé de la démonstration (6 minutes)
 
@@ -228,7 +248,7 @@ Les bases juridiques et durées choisies sont des hypothèses de démonstration,
 python3 -m pytest -q          # base de test : KAMAN_TEST_BASE, sinon le conteneur local (kaman_test)
 ```
 
-58 tests : scénarios T01 à T07 de la conception, consentement de la personne et révocation, comptes et mots de passe temporaires,
+64 tests : formulaires publiés et minimisation, affiliation et équipe, mineurs et accord parental, demandes de droits, scénarios T01 à T07 de la conception, consentement de la personne et révocation, comptes et mots de passe temporaires,
 blocage en base, masquage des usagers pour le personnel, canal (rejeu, altération, faux serveur), enveloppe (rejeu, altération,
 intrus, faux destinataire), anonymisation, jeu complet, point d'entrée hébergé et garde-fous de l'agent IA. Le parcours de
 recette dans un navigateur est dans kaman-frontend (`tests/parcours.py`).
