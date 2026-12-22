@@ -14,14 +14,16 @@
       "libelle": "Nom complet",
       "type": "texte",
       "section": "Vous",
-      "aide": "Tel qu'il figure sur votre pièce d'identité."
+      "aide": "Tel qu'il figure sur votre pièce d'identité.",
+      "sensibilite": "elevee"
     },
     "contact": {
       "libelle": "Téléphone ou e-mail",
       "type": "texte",
       "section": "Vous",
       "aide": "Pour vous prévenir si le créneau change.",
-      "exemple": "600 11 22 33"
+      "exemple": "600 11 22 33",
+      "sensibilite": "elevee"
     },
     "commune": {
       "libelle": "Commune de résidence",

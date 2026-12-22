@@ -13,13 +13,15 @@
     "nom": {
       "libelle": "Nom complet",
       "type": "texte",
-      "section": "Vous"
+      "section": "Vous",
+      "sensibilite": "elevee"
     },
     "numero_etudiant": {
       "libelle": "Numéro étudiant",
       "type": "texte",
       "section": "Votre inscription",
-      "exemple": "ETU-26-0042"
+      "exemple": "ETU-26-0042",
+      "sensibilite": "elevee"
     },
     "filiere": {
       "libelle": "Filière",

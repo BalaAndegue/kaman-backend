@@ -119,6 +119,14 @@ Mot de passe commun : `demo-kaman-2026`. Ces comptes n'existent qu'en mode démo
 - **Droits (art. 37 à 43).** L'usager adresse à une structure une demande d'accès, de rectification, d'effacement,
   d'opposition ou de portabilité ; la structure la reçoit sous pseudonyme et répond. Délai indicatif : 30 jours.
 - **Partage de groupe.** Un même partage peut viser plusieurs personnes ; chacune garde un accès séparé, révocable.
+- **Membrane de la donnée** (idée de rgpdOS, Tchana et al., DSN 2023). Chaque champ déclare ses finalités, sa conservation
+  et sa **sensibilité** (`normale` ou `elevee` : un champ élevé ne part jamais chez le sous-traitant). Chaque valeur garde sa
+  **provenance** (`usager`, `parent`, `personne de confiance`) et sa date de correction : un rôle, jamais un identifiant,
+  pour que la base volée ne relie rien à une personne ; qui exactement est écrit au journal. L'export de l'usager
+  restitue cette membrane, dans un format structuré.
+- **Effacement.** Données **et clés** détruites : une ancienne sauvegarde ou un journal du disque ne contient que du
+  chiffré devenu indéchiffrable.
+- **Journal par rôle.** L'administration Kaman ne voit que ses propres actes.
 
 ## Déroulé de la démonstration (6 minutes)
 
@@ -248,7 +256,7 @@ Les bases juridiques et durées choisies sont des hypothèses de démonstration,
 python3 -m pytest -q          # base de test : KAMAN_TEST_BASE, sinon le conteneur local (kaman_test)
 ```
 
-64 tests : formulaires publiés et minimisation, affiliation et équipe, mineurs et accord parental, demandes de droits, scénarios T01 à T07 de la conception, consentement de la personne et révocation, comptes et mots de passe temporaires,
+65 tests : membrane (sensibilité, provenance), formulaires publiés et minimisation, affiliation et équipe, mineurs et accord parental, demandes de droits, scénarios T01 à T07 de la conception, consentement de la personne et révocation, comptes et mots de passe temporaires,
 blocage en base, masquage des usagers pour le personnel, canal (rejeu, altération, faux serveur), enveloppe (rejeu, altération,
 intrus, faux destinataire), anonymisation, jeu complet, point d'entrée hébergé et garde-fous de l'agent IA. Le parcours de
 recette dans un navigateur est dans kaman-frontend (`tests/parcours.py`).

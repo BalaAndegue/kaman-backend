@@ -401,9 +401,12 @@ def creer_app(config: Config) -> FastAPI:
         if len(iv) != 12:
             raise Refus(422, "Chiffrement invalide")
 
-    def ranger(c, dossier_id, champ, v: Valeur):
-        c.execute("""INSERT INTO donnees.valeurs VALUES(%s, %s, %s, %s) ON CONFLICT (dossier_id, champ)
-                     DO UPDATE SET iv = EXCLUDED.iv, chiffre = EXCLUDED.chiffre""", (dossier_id, champ, v.iv, v.chiffre))
+    def ranger(c, dossier_id, champ, v: Valeur, origine="usager", modifie_le=None):
+        c.execute("""INSERT INTO donnees.valeurs(dossier_id, champ, iv, chiffre, origine, modifie_le)
+                     VALUES(%s, %s, %s, %s, %s, %s) ON CONFLICT (dossier_id, champ)
+                     DO UPDATE SET iv = EXCLUDED.iv, chiffre = EXCLUDED.chiffre, origine = EXCLUDED.origine,
+                                   modifie_le = EXCLUDED.modifie_le""",
+                  (dossier_id, champ, v.iv, v.chiffre, origine, modifie_le))
         c.execute("""INSERT INTO coffre.cles VALUES(%s, %s, %s) ON CONFLICT (dossier_id, champ)
                      DO UPDATE SET enveloppe = EXCLUDED.enveloppe""", (dossier_id, champ, v.cle))
 
@@ -615,14 +618,15 @@ def creer_app(config: Config) -> FastAPI:
                     fin = auto["expire_le"]
             valeurs = {}
             if d.autorise:
-                for l in c.execute("""SELECT v.champ, v.iv, v.chiffre, k.enveloppe FROM donnees.valeurs v
+                for l in c.execute("""SELECT v.champ, v.iv, v.chiffre, v.origine, v.modifie_le, k.enveloppe FROM donnees.valeurs v
                                       JOIN coffre.cles k USING (dossier_id, champ) WHERE dossier_id = %s""", (dossier_id,)):
                     if l["champ"] in d.champs:
                         try:
                             cle = cles.reenvelopper(l["enveloppe"], corps.cle_publique)
                         except ValueError:
                             raise Refus(422, "Clé publique invalide") from None
-                        valeurs[l["champ"]] = {"iv": l["iv"], "chiffre": l["chiffre"], "cle": cle}
+                        valeurs[l["champ"]] = {"iv": l["iv"], "chiffre": l["chiffre"], "cle": cle,
+                                               "origine": l["origine"], "modifie_le": l["modifie_le"]}
             trancher(c, a, "lecture", d, dossier, corps.finalite, regle["version"])
         return {"champs": valeurs, "secondes": fin - t if fin else None}
 
@@ -643,7 +647,9 @@ def creer_app(config: Config) -> FastAPI:
                 trancher(c, a, "correction", moteur.refus("Identité non confirmée"), dossier)
             controler_valeur(corps.valeur)
             trancher(c, a, "correction", moteur.Decision(True, motif, (champ,)), dossier, version=regle["version"])
-            ranger(c, dossier_id, champ, corps.valeur)
+            origine = ("parent" if titulaires(a).get(dossier["pseudonyme"]) else "usager") if proprietaire(a, dossier) \
+                else "personne de confiance"
+            ranger(c, dossier_id, champ, corps.valeur, origine, maintenant())
         return {"ok": True}
 
     @app.post("/api/dossiers/{dossier_id}/statut")
@@ -1045,6 +1051,8 @@ def creer_app(config: Config) -> FastAPI:
             return [l for l in lignes if l["role"] == "agent" and l["acteur"] == (a["nom"] or a["identifiant"])], integrite
         if a["role"] == "ssi":
             return masquer_usagers(lignes), integrite
+        if a["role"] == "admin":  # l'administration Kaman ne voit que ses propres actes : affiliations, comptes créés
+            return [l for l in lignes if l["role"] == "admin"], integrite
         # Le superviseur ne voit pas les consultations des usagers sur leurs propres données.
         return masquer_usagers([l for l in lignes if l["service"] == a["service"]
                                 and not (l["role"] == "usager" and l["action"] == "lecture")]), integrite

@@ -98,6 +98,9 @@ def test_administration_affilie_une_structure(client):
     assert r.status_code == 201
     assert client("awa", agent["mot_de_passe"]).get("/api/dossiers").json()[0]["id"] == i
     assert client("amina").post("/api/admin/structures", json={}).status_code in (403, 422)
+    # Elle ne voit au journal que ses propres actes, jamais ceux des usagers ou de la sécurité.
+    lignes = client("kaman").get("/api/journal").json()["entrees"]
+    assert lignes and all(l["role"] == "admin" for l in lignes)
 
 
 def test_mineur_et_accord_parental(client, appli):
@@ -135,3 +138,31 @@ def test_demande_d_exercice_d_un_droit(client):
     assert sophie.post(f"/api/requetes/{q['id']}/reponse", json={"etat": "traitée", "reponse": "Copie disponible dans votre espace."}).status_code == 200
     assert amina.get("/api/requetes").json()[0]["etat"] == "traitée"
     assert any(l["action"] == "réponse à une demande de droit" for l in amina.get("/api/journal").json()["entrees"])
+
+
+def test_membrane_sensibilite_et_provenance(client, horloge):
+    sophie = client("sophie")
+    regle = sophie.get("/api/formulaire").json()["actuel"]
+    assert regle["champs"]["nom"]["sensibilite"] == "elevee" and regle["champs"]["motif"]["sensibilite"] == "normale"
+    regle["champs"]["motif"]["sensibilite"] = "secrete"
+    assert sophie.post("/api/formulaire", json={"regle": regle}).status_code == 422
+    regle["champs"]["motif"]["sensibilite"] = "elevee"  # le motif part chez le sous-traitant : refusé s'il devient sensible
+    r = sophie.post("/api/formulaire", json={"regle": regle})
+    assert r.status_code == 422 and "sous-traitant" in r.json()["erreur"]
+
+    amina = client("amina")
+    i, r = deposer(amina, "mairie", {"nom": "Amina Test", "contact": "600", "commune": "Yaoundé I", "motif": "Acte de mariage"})
+    assert r.status_code == 201
+    v = lire(amina, i).json()["champs"]
+    assert v["contact"]["origine"] == "usager" and v["contact"]["modifie_le"] is None
+    conf = amina.get("/api/config").json()
+    nouvelle = chiffrer(conf["cle_coffre"], i, "contact", "677 00 00 00")
+    assert amina.put(f"/api/dossiers/{i}/champs/contact", json={"valeur": nouvelle, "mot_de_passe": MOT_DE_PASSE}).status_code == 200
+    v = lire(amina, i).json()["champs"]
+    assert v["contact"]["origine"] == "usager" and v["contact"]["modifie_le"] == horloge.t
+    # Correction par une personne de confiance : la provenance le dit, sans jamais nommer qui (le journal le sait).
+    assert amina.post(f"/api/dossiers/{i}/partages", json={"identifiant": "joseph", "champs": ["contact"], "jours": 7,
+                                                          "modifier": True}).status_code == 201
+    assert client("joseph").put(f"/api/dossiers/{i}/champs/contact",
+                                json={"valeur": nouvelle, "mot_de_passe": MOT_DE_PASSE}).status_code == 200
+    assert lire(amina, i).json()["champs"]["contact"]["origine"] == "personne de confiance"

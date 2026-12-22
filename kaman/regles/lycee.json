@@ -15,13 +15,15 @@
     "nom": {
       "libelle": "Nom de l'élève",
       "type": "texte",
-      "section": "L'élève"
+      "section": "L'élève",
+      "sensibilite": "elevee"
     },
     "date_naissance": {
       "libelle": "Date de naissance",
       "type": "date",
       "section": "L'élève",
-      "aide": "Pour vérifier l'âge d'entrée en seconde."
+      "aide": "Pour vérifier l'âge d'entrée en seconde.",
+      "sensibilite": "elevee"
     },
     "classe": {
       "libelle": "Classe demandée",
@@ -43,7 +45,8 @@
       "libelle": "Téléphone d'un parent",
       "type": "telephone",
       "section": "La famille",
-      "aide": "Joint seulement avec votre accord."
+      "aide": "Joint seulement avec votre accord.",
+      "sensibilite": "elevee"
     }
   },
   "finalites": {

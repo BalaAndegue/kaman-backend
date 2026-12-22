@@ -21,6 +21,9 @@ TYPES_CHAMP = {"texte", "texte_long", "nombre", "date", "email", "telephone", "c
 BASES = {"consentement", "mission_interet_public", "obligation_legale", "contrat", "interet_vital"}
 
 
+SENSIBILITES = ("normale", "elevee")
+
+
 class RegleInvalide(ValueError):
     pass
 
@@ -53,6 +56,10 @@ def valider_regle(r: dict, nom: str = "règle") -> dict:
             erreur(f"champ {cle} : une liste fermée demande au moins deux choix")
         if c["type"] not in ("choix", "oui_non"):
             c.pop("choix", None)
+        # Membrane du champ : niveau de sensibilité, déclaré par la structure (identifiant ou donnée sensible : « elevee »).
+        c.setdefault("sensibilite", "normale")
+        if c["sensibilite"] not in SENSIBILITES:
+            erreur(f"champ {cle} : sensibilité inconnue « {c['sensibilite']} »")
     utilises = set()
     for f_nom, f in r["finalites"].items():
         inconnus = set(f["champs"]) - r["champs"].keys()
@@ -77,6 +84,8 @@ def valider_regle(r: dict, nom: str = "règle") -> dict:
     st = r["sous_traitance"]
     if int(st["seuil"]) < 5 or any("choix" not in r["champs"].get(c, {}) for c in st["champs"]):
         erreur("sous-traitance : seuil trop bas ou champ sans liste fermée")
+    if any(r["champs"][c]["sensibilite"] == "elevee" for c in st["champs"]):
+        erreur("sous-traitance : un champ de sensibilité élevée ne sort jamais vers le sous-traitant")
     return r
 
 
