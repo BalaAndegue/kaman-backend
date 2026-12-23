@@ -166,3 +166,43 @@ def test_membrane_sensibilite_et_provenance(client, horloge):
     assert client("joseph").put(f"/api/dossiers/{i}/champs/contact",
                                 json={"valeur": nouvelle, "mot_de_passe": MOT_DE_PASSE}).status_code == 200
     assert lire(amina, i).json()["champs"]["contact"]["origine"] == "personne de confiance"
+
+
+def test_administration_fiche_suspension_et_sante(client):
+    admin, sophie, paul, amina = client("kaman"), client("sophie"), client("paul"), client("amina")
+    # La fiche d'une structure : versions, équipe, compteurs ; aucun identifiant d'usager.
+    fiche = admin.get("/api/admin/structures/mairie").json()
+    assert fiche["versions"] and any(e["identifiant"] == "sophie" for e in fiche["equipe"])
+    assert sum(s["n"] for s in fiche["statuts"]) > 0 and fiche["sensibles"] >= 1 and fiche["finalites"]
+    texte = str(fiche)
+    assert "amina" not in texte and "USG-" not in texte
+    assert admin.get("/api/admin/structures/inconnue").status_code == 404
+    assert amina.get("/api/admin/structures/mairie").status_code == 403
+    assert sophie.get("/api/admin/sante").status_code == 403
+    # L'usager dépose une demande de droit avant la suspension.
+    q = amina.post("/api/requetes", json={"service": "mairie", "type": "acces", "precision": ""}).json()["id"]
+    # Suspendre exige un motif ; le personnel perd aussitôt ses accès, l'usager ne peut plus déposer.
+    assert admin.post("/api/admin/structures/mairie/suspension", json={"suspendre": True}).status_code == 422
+    assert admin.post("/api/admin/structures/mairie/suspension", json={"suspendre": True, "motif": "Audit de conformité en cours"}).status_code == 200
+    assert admin.post("/api/admin/structures/mairie/suspension", json={"suspendre": True, "motif": "encore une fois"}).status_code == 409
+    assert paul.get("/api/dossiers").status_code == 401  # sessions fermées
+    paul = client("paul")
+    r = paul.get("/api/dossiers")
+    assert r.status_code == 403 and "suspendue" in r.json()["erreur"]
+    assert paul.get("/api/moi").json()["structure_suspendue"]["motif"] == "Audit de conformité en cours"
+    assert client("rose").get("/api/dossiers").status_code == 200  # les autres structures continuent
+    assert admin.get("/api/config").json()["suspendues"] == {"mairie": "Audit de conformité en cours"}
+    i, r = deposer(amina, "mairie", {"nom": "Amina", "contact": "600", "commune": "Yaoundé I", "motif": "Acte de naissance"})
+    assert r.status_code in (403, 422) and "suspendue" in r.json()["erreur"]
+    # Les droits des usagers continuent : la superviseure répond encore.
+    sophie = client("sophie")
+    assert sophie.post(f"/api/requetes/{q}/reponse", json={"etat": "traitée", "reponse": "Copie envoyée."}).status_code == 200
+    # Santé de la plateforme.
+    s = admin.get("/api/admin/sante").json()
+    assert s["integrite"]["integre"] is True
+    assert s["suspendues"] == 1 and s["structures"] >= 3 and s["dossiers"] > 0 and s["journal"] > 0
+    # Réactivation, et tout est au journal de l'administration.
+    assert admin.post("/api/admin/structures/mairie/suspension", json={"suspendre": False}).status_code == 200
+    assert client("paul").get("/api/dossiers").status_code == 200
+    actions = [l["action"] for l in admin.get("/api/journal").json()["entrees"]]
+    assert "suspension d'une structure" in actions and "réactivation d'une structure" in actions

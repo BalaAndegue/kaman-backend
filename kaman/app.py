@@ -197,6 +197,11 @@ class Suspension(Strict):
     suspendre: bool
 
 
+class SuspensionStructure(Strict):
+    suspendre: bool
+    motif: str = Field(default="", max_length=300)
+
+
 # Ce que copie un voleur : tout, sauf les jetons de session (de toute façon hachés).
 TABLES_VOLEES = ("donnees.dossiers", "donnees.valeurs", "coffre.comptes", "coffre.cles", "coffre.exceptions",
                  "coffre.partages", "coffre.signalements", "coffre.journal", "coffre.tete", "coffre.lots")
@@ -317,7 +322,10 @@ def creer_app(config: Config) -> FastAPI:
                               AND temporaire_jusqu_au <= %s FOR UPDATE""", (maintenant(),)).fetchall():
             suspendre(c, l, "mot de passe temporaire expiré")
 
-    def acteur(c, request: Request, *roles):
+    def suspendue(c, service):
+        return c.execute("SELECT * FROM coffre.structures WHERE service = %s", (service,)).fetchone() if service else None
+
+    def acteur(c, request: Request, *roles, malgre_suspension=False):
         jeton = empreinte_jeton(request.cookies.get("session", ""))
         l = c.execute("""SELECT p.* FROM coffre.sessions s JOIN coffre.comptes p ON p.id = s.compte_id
                          WHERE s.jeton = %s AND s.expire_le > %s""", (jeton, maintenant())).fetchone()
@@ -330,6 +338,8 @@ def creer_app(config: Config) -> FastAPI:
             raise Refus(401, "Mot de passe temporaire expiré : compte suspendu")
         if roles and l["role"] not in roles:
             raise Refus(403, "Action non prévue pour votre rôle")
+        if l["role"] in ("agent", "superviseur") and not malgre_suspension and (s := suspendue(c, l["service"])):
+            raise Refus(403, f"Structure suspendue par l'administration Kaman : {s['motif']}")
         a = dict(l)
         # Autorité parentale (art. 9 (3)) : un parent agit aussi sur les dossiers de ses enfants rattachés.
         a["enfants"] = c.execute("""SELECT id, identifiant FROM coffre.comptes WHERE tuteur_id = %s
@@ -482,6 +492,10 @@ def creer_app(config: Config) -> FastAPI:
             ouvrir_session(c, a, reponse)
         return {"ok": True}
 
+    def suspensions():
+        with base.ouvrir() as c:
+            return {l["service"]: l["motif"] for l in c.execute("SELECT service, motif FROM coffre.structures")}
+
     @app.get("/api/config")
     def config_publique():
         return {"version": VERSION, "demo": demo, "hebergement": config.hebergement, "cle_coffre": cles.publique,
@@ -490,18 +504,21 @@ def creer_app(config: Config) -> FastAPI:
                 "mot_de_passe_demo": MOT_DE_PASSE if demo else None,
                 "comptes_demo": [{"identifiant": i, "role": r, "service": s, "nom": n} for i, r, s, n in COMPTES]
                 if demo else [], "types_requete": TYPES_REQUETE, "delai_requete_jours": DELAI_REQUETE // 86400,
-                "ia": modele.disponible(), "soustraitant": soustraitant.protection if soustraitant else None}
+                "ia": modele.disponible(), "soustraitant": soustraitant.protection if soustraitant else None,
+                "suspendues": suspensions()}
 
     @app.get("/api/moi")
     def moi(request: Request):
         with base.ouvrir() as c:
-            a = acteur(c, request)
+            a = acteur(c, request, malgre_suspension=True)
+            s = suspendue(c, a["service"]) if a["role"] in ("agent", "superviseur") else None
             tuteur = c.execute("SELECT identifiant FROM coffre.comptes WHERE id = %s", (a["tuteur_id"],)).fetchone() \
                 if a["tuteur_id"] else None
         return {**{k: a[k] for k in ("identifiant", "role", "service", "nom", "temporaire_jusqu_au", "mineur", "tutelle")},
                 "tuteur": tuteur["identifiant"] if tuteur else None, "enfants": [e["identifiant"] for e in a["enfants"]],
                 "doit_changer": a["temporaire_jusqu_au"] is not None,
-                "compte_demo": demo and a["identifiant"] in COMPTES_DEMO}
+                "compte_demo": demo and a["identifiant"] in COMPTES_DEMO,
+                "structure_suspendue": {"motif": s["motif"], "depuis": s["depuis"]} if s else None}
 
     @app.get("/api/session")
     def session(request: Request):
@@ -529,6 +546,8 @@ def creer_app(config: Config) -> FastAPI:
             if regle is None:
                 raise Refus(404, "Service inconnu")
             d = moteur.decider_collecte(regle, a, corps.champs, corps.consentement)
+            if d.autorise and suspendue(c, corps.service):
+                d = moteur.refus("Structure suspendue par l'administration Kaman : elle ne reçoit plus de dossiers")
             if d.autorise and corps.regle_version != regle["version"]:
                 d = moteur.refus("Le formulaire a changé : rechargez la page")
             if d.autorise and a["mineur"] and a["tutelle"] != "acceptée":
@@ -1263,11 +1282,103 @@ def creer_app(config: Config) -> FastAPI:
                 FROM coffre.comptes WHERE service IS NOT NULL GROUP BY service""")}
             dossiers = {l["service"]: l["n"] for l in c.execute("SELECT service, count(*) AS n FROM donnees.dossiers GROUP BY 1")}
             versions = {l["service"]: l["n"] for l in c.execute("SELECT service, count(*) AS n FROM donnees.formulaires GROUP BY 1")}
+            susp = {l["service"]: l for l in c.execute("SELECT * FROM coffre.structures")}
         return [{"service": s, "libelle": r["libelle"], "responsable": r["responsable"], "categorie": r.get("categorie", ""),
                  "description": r.get("description", ""), "version": r["version"], "versions": versions.get(s, 0),
                  "champs": len(r["champs"]), "base_juridique": r["base_juridique"]["libelle"], "dossiers": dossiers.get(s, 0),
-                 "agents": comptes.get(s, {}).get("agents", 0), "superviseurs": comptes.get(s, {}).get("superviseurs")}
+                 "agents": comptes.get(s, {}).get("agents", 0), "superviseurs": comptes.get(s, {}).get("superviseurs"),
+                 "suspension": {"motif": susp[s]["motif"], "depuis": susp[s]["depuis"], "par": susp[s]["par"]} if s in susp else None}
                 for s, r in sorted(regles.items())]
+
+    @app.get("/api/admin/structures/{service}")
+    def fiche_structure(service: str, request: Request):
+        """Tout ce qui décrit une structure, sans aucune donnée personnelle : des comptes, des versions, des compteurs."""
+        if service not in regles:
+            raise Refus(404, "Structure inconnue")
+        t, r = maintenant(), regles[service]
+        with base.ouvrir() as c:
+            acteur(c, request, "admin")
+            versions = c.execute("""SELECT version, publie_le, publie_par FROM donnees.formulaires WHERE service = %s
+                                    ORDER BY id DESC""", (service,)).fetchall()
+            equipe = c.execute("""SELECT identifiant, nom, role, etat, derniere_connexion FROM coffre.comptes
+                                  WHERE service = %s AND role IN ('agent', 'superviseur') ORDER BY role DESC, identifiant""",
+                               (service,)).fetchall()
+            statuts = {l["statut"]: l["n"] for l in c.execute(
+                "SELECT statut, count(*) AS n FROM donnees.dossiers WHERE service = %s GROUP BY 1", (service,))}
+            requetes = c.execute("""SELECT count(*) FILTER (WHERE etat = 'ouverte') AS ouvertes,
+                                    count(*) FILTER (WHERE etat = 'ouverte' AND echeance < %s) AS en_retard,
+                                    count(*) FILTER (WHERE etat <> 'ouverte') AS traitees FROM coffre.requetes WHERE service = %s""",
+                                 (t, service)).fetchone()
+            signalements = c.execute("""SELECT count(*) FILTER (WHERE reponse IS NULL) AS ouverts, count(*) AS total
+                                        FROM coffre.signalements WHERE service = %s""", (service,)).fetchone()
+            activite = c.execute("""SELECT count(*) FILTER (WHERE date > %s) AS actes_7_jours,
+                                    count(*) FILTER (WHERE date > %s AND decision = 'refusé') AS refus_7_jours, max(date) AS dernier
+                                    FROM coffre.journal WHERE service = %s""", (t - 7 * 86400, t - 7 * 86400, service)).fetchone()
+            lots = c.execute("""SELECT envoye_le, protection FROM coffre.lots WHERE service = %s ORDER BY id DESC LIMIT 5""",
+                             (service,)).fetchall()
+            s = suspendue(c, service)
+        return {"service": service, "libelle": r["libelle"], "responsable": r["responsable"], "categorie": r.get("categorie", ""),
+                "description": r.get("description", ""), "version": r["version"], "base_juridique": r["base_juridique"]["libelle"],
+                "finalites": [{"id": k, "libelle": f["libelle"], "champs": len(f["champs"]), "exceptionnel": f.get("exceptionnel", False)}
+                              for k, f in r["finalites"].items()],
+                "champs": len(r["champs"]), "sensibles": sum(1 for v in r["champs"].values() if v.get("sensibilite") == "elevee"),
+                "conservation_jours": r.get("conservation_jours"), "sous_traitance": r.get("sous_traitance", {}).get("champs", []),
+                "versions": versions, "equipe": equipe, "statuts": [{"statut": k, "n": statuts.get(k, 0)} for k in r["statuts"]],
+                "requetes": requetes, "signalements": signalements, "activite": activite, "lots": lots,
+                "suspension": {"motif": s["motif"], "depuis": s["depuis"], "par": s["par"]} if s else None}
+
+    @app.post("/api/admin/structures/{service}/suspension")
+    def suspendre_structure(service: str, corps: SuspensionStructure, request: Request):
+        if service not in regles:
+            raise Refus(404, "Structure inconnue")
+        with base.ouvrir() as c:
+            a = acteur(c, request, "admin")
+            deja = suspendue(c, service)
+            if corps.suspendre:
+                if deja:
+                    raise Refus(409, "Structure déjà suspendue")
+                motif = corps.motif.strip()
+                if len(motif) < 5:
+                    raise Refus(422, "Indiquez le motif de la suspension")
+                c.execute("INSERT INTO coffre.structures(service, motif, depuis, par) VALUES(%s, %s, %s, %s)",
+                          (service, motif, maintenant(), a["nom"] or a["identifiant"]))
+                # Les sessions du personnel sont fermées : plus aucune lecture à partir de maintenant.
+                c.execute("""DELETE FROM coffre.sessions WHERE compte_id IN (SELECT id FROM coffre.comptes
+                             WHERE service = %s AND role IN ('agent', 'superviseur'))""", (service,))
+                decision = moteur.Decision(True, f"{regles[service]['libelle']} : {motif}. Dépôts et traitements arrêtés, droits des usagers maintenus")
+            else:
+                if not deja:
+                    raise Refus(409, "Structure non suspendue")
+                c.execute("DELETE FROM coffre.structures WHERE service = %s", (service,))
+                decision = moteur.Decision(True, f"{regles[service]['libelle']} : reprise des dépôts et des traitements")
+            base.journaliser(c, maintenant(), {**a, "service": service},
+                             "suspension d'une structure" if corps.suspendre else "réactivation d'une structure", decision)
+        return {"ok": True}
+
+    @app.get("/api/admin/sante")
+    def sante(request: Request):
+        """État de la plateforme : chaîne du journal, comptes, files d'attente, derniers lots. Aucune donnée personnelle."""
+        t = maintenant()
+        with base.ouvrir() as c:
+            acteur(c, request, "admin")
+            lignes, tete = base.lire_journal(c)
+            comptes = c.execute("SELECT role, etat, count(*) AS n FROM coffre.comptes GROUP BY role, etat ORDER BY role, etat").fetchall()
+            dossiers = c.execute("SELECT count(*) AS n FROM donnees.dossiers").fetchone()["n"]
+            requetes = c.execute("""SELECT count(*) FILTER (WHERE etat = 'ouverte') AS ouvertes,
+                                    count(*) FILTER (WHERE etat = 'ouverte' AND echeance < %s) AS en_retard FROM coffre.requetes""",
+                                 (t,)).fetchone()
+            signalements = c.execute("SELECT count(*) FILTER (WHERE reponse IS NULL) AS ouverts FROM coffre.signalements").fetchone()
+            mineurs = c.execute("""SELECT count(*) FILTER (WHERE accord_parental = 'en attente') AS en_attente
+                                   FROM donnees.dossiers""").fetchone()
+            lots = c.execute("SELECT service, envoye_le, protection FROM coffre.lots ORDER BY id DESC LIMIT 5").fetchall()
+            nb_susp = c.execute("SELECT count(*) AS n FROM coffre.structures").fetchone()["n"]
+        jour = [l for l in lignes if l["date"] > t - 86400]
+        return {"integrite": cles.verifier_journal(lignes, tete), "journal": len(lignes), "actes_24_h": len(jour),
+                "refus_24_h": sum(1 for l in jour if l["decision"] == "refusé"), "comptes": comptes, "dossiers": dossiers,
+                "structures": len(regles), "suspendues": nb_susp, "requetes": requetes, "signalements": signalements,
+                "accords_parentaux_en_attente": mineurs["en_attente"], "lots": lots,
+                "soustraitant": soustraitant.protection if soustraitant else None, "ia": modele.disponible(),
+                "hebergement": config.hebergement, "version": VERSION}
 
     @app.post("/api/admin/structures", status_code=201)
     def nouvelle_structure(corps: NouvelleStructure, request: Request):
@@ -1289,7 +1400,7 @@ def creer_app(config: Config) -> FastAPI:
     @app.get("/api/requetes")
     def requetes(request: Request):
         with base.ouvrir() as c:
-            a = acteur(c, request, "usager", "superviseur")
+            a = acteur(c, request, "usager", "superviseur", malgre_suspension=True)
             if a["role"] == "usager":
                 return c.execute("SELECT * FROM coffre.requetes WHERE compte_id = %s ORDER BY id DESC", (a["id"],)).fetchall()
             lignes = c.execute("SELECT * FROM coffre.requetes WHERE service = %s ORDER BY etat = 'ouverte' DESC, id DESC",
@@ -1317,7 +1428,7 @@ def creer_app(config: Config) -> FastAPI:
         if corps.etat not in ("traitée", "refusée"):
             raise Refus(422, "État : traitée ou refusée")
         with base.ouvrir() as c:
-            a = acteur(c, request, "superviseur")
+            a = acteur(c, request, "superviseur", malgre_suspension=True)  # suspendue, la structure répond encore aux droits
             q = c.execute("SELECT * FROM coffre.requetes WHERE id = %s AND service = %s FOR UPDATE", (requete_id, a["service"])).fetchone()
             if q is None:
                 raise Refus(404, "Demande introuvable")

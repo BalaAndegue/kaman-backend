@@ -127,6 +127,14 @@ Mot de passe commun : `demo-kaman-2026`. Ces comptes n'existent qu'en mode démo
 - **Effacement.** Données **et clés** détruites : une ancienne sauvegarde ou un journal du disque ne contient que du
   chiffré devenu indéchiffrable.
 - **Journal par rôle.** L'administration Kaman ne voit que ses propres actes.
+- **Fiche d'une structure.** Versions publiées, équipe (comptes du personnel), dossiers par statut, demandes de droits,
+  signalements, activité au journal, lots envoyés au sous-traitant : des compteurs, jamais une donnée d'usager
+  (`GET /api/admin/structures/{service}`).
+- **Suspension d'une structure.** Avec un motif inscrit au journal (`POST /api/admin/structures/{service}/suspension`) :
+  les sessions du personnel sont fermées, plus aucun dépôt ni traitement ; le superviseur répond encore aux demandes de
+  droits et les usagers gardent l'accès à leurs dossiers. La réactivation est aussi journalisée.
+- **Santé de la plateforme.** Intégrité de la chaîne du journal, comptes par rôle, files d'attente (droits, signalements,
+  accords parentaux), derniers lots, services (`GET /api/admin/sante`).
 
 ## Déroulé de la démonstration (6 minutes)
 
@@ -256,7 +264,7 @@ Les bases juridiques et durées choisies sont des hypothèses de démonstration,
 python3 -m pytest -q          # base de test : KAMAN_TEST_BASE, sinon le conteneur local (kaman_test)
 ```
 
-65 tests : membrane (sensibilité, provenance), formulaires publiés et minimisation, affiliation et équipe, mineurs et accord parental, demandes de droits, scénarios T01 à T07 de la conception, consentement de la personne et révocation, comptes et mots de passe temporaires,
+66 tests : administration (fiche, suspension, santé), membrane (sensibilité, provenance), formulaires publiés et minimisation, affiliation et équipe, mineurs et accord parental, demandes de droits, scénarios T01 à T07 de la conception, consentement de la personne et révocation, comptes et mots de passe temporaires,
 blocage en base, masquage des usagers pour le personnel, canal (rejeu, altération, faux serveur), enveloppe (rejeu, altération,
 intrus, faux destinataire), anonymisation, jeu complet, point d'entrée hébergé et garde-fous de l'agent IA. Le parcours de
 recette dans un navigateur est dans kaman-frontend (`tests/parcours.py`).
